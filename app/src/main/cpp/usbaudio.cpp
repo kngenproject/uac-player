@@ -221,7 +221,6 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     int need = ((rate + g.pps - 1) / g.pps) * g.fb;
     if (need > g.cur.maxpkt) return J(e, "ERR rate " + std::to_string(rate) + " Hz terlalu tinggi untuk alt ini");
 
-    libusb_set_auto_detach_kernel_driver(g.h, 1);
     int r;
     if (g.acIntf >= 0) libusb_claim_interface(g.h, g.acIntf);
     r = libusb_claim_interface(g.h, g.cur.intf);
