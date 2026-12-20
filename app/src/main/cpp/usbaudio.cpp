@@ -2,6 +2,7 @@
 #include <libusb.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <cmath>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -24,19 +25,24 @@ static struct {
     Alt cur{};
     int rate = 0, srcCh = 2, pps = 1000, np = 4, fb = 4, acc = 0;
     std::vector<uint8_t> ring;
-    size_t head = 0, tail = 0, count = 0;
+    size_t head = 0, tail = 0, count = 0, cap = 0;
     std::mutex mu;
     std::condition_variable cv;
     std::vector<libusb_transfer*> tr;
     std::atomic<int> active{0};
     std::atomic<bool> running{false};
     std::atomic<bool> abort{false};
+    std::atomic<float> gain{1.0f};
     bool streaming = false;
+    bool configured = false;
     std::thread th;
 } g;
 
 static jstring J(JNIEnv* e, const std::string& s) { return e->NewStringUTF(s.c_str()); }
 static std::string E(const char* w, int r) { return std::string("ERR ") + w + ": " + libusb_error_name(r); }
+static std::string info() {
+    return "OK " + std::to_string(g.rate) + " Hz / " + std::to_string(g.cur.sub * 8) + " bit";
+}
 
 static void parse(libusb_config_descriptor* cfg) {
     for (int i = 0; i < cfg->bNumInterfaces; i++) {
@@ -147,6 +153,7 @@ static void stopStream() {
     g.tr.clear();
     g.active = 0;
     g.streaming = false;
+    g.configured = false;
     std::lock_guard<std::mutex> l(g.mu);
     g.head = g.tail = g.count = 0;
 }
@@ -167,8 +174,8 @@ static void push(const std::vector<uint8_t>& o) {
     while (off < o.size() && !g.abort) {
         {
             std::unique_lock<std::mutex> l(g.mu);
-            g.cv.wait_for(l, std::chrono::milliseconds(50), [] { return g.count < g.ring.size() || g.abort; });
-            size_t room = g.ring.size() - g.count;
+            g.cv.wait_for(l, std::chrono::milliseconds(50), [] { return g.count < g.cap || g.abort; });
+            size_t room = g.cap > g.count ? g.cap - g.count : 0;
             size_t m = std::min(room, o.size() - off);
             for (size_t i = 0; i < m;) {
                 size_t c = std::min(m - i, g.ring.size() - g.tail);
@@ -188,7 +195,7 @@ extern "C" {
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jint fd) {
     closeAll();
     g.abort = false;
-    libusb_set_option(nullptr, (libusb_option)2);  // NO_DEVICE_DISCOVERY (wajib di Android non-root)
+    libusb_set_option(nullptr, (libusb_option)2);  // NO_DEVICE_DISCOVERY
     int r = libusb_init(&g.ctx);
     if (r) return J(e, E("init", r));
     r = libusb_wrap_sys_device(g.ctx, (intptr_t)dup(fd), &g.h);
@@ -205,6 +212,11 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jin
 }
 
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, jint rate, jint ch) {
+    if (g.configured && g.rate == rate) {  // rate sama: lanjut tanpa putus (gapless)
+        g.srcCh = ch < 1 ? 1 : ch;
+        return J(e, info());
+    }
+    stopStream();
     const Alt* best = nullptr;
     for (int sub : {2, 3, 4}) {
         for (const Alt& a : g.alts) if (a.ch == 2 && a.sub == sub) { best = &a; break; }
@@ -243,9 +255,11 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     {
         std::lock_guard<std::mutex> l(g.mu);
         g.ring.assign((size_t)rate * g.fb, 0);
+        g.cap = (size_t)(rate / 4) * g.fb;  // buffer 250 ms: volume/seek responsif
         g.head = g.tail = g.count = 0;
     }
-    return J(e, "OK " + std::to_string(rate) + " Hz, slot " + std::to_string(g.cur.sub * 8) + " bit, " + std::to_string(g.pps) + " pkt/s");
+    g.configured = true;
+    return J(e, info());
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_write(JNIEnv* e, jobject, jshortArray a, jint n) {
@@ -254,9 +268,12 @@ JNIEXPORT void JNICALL Java_com_kngen_uac_Native_write(JNIEnv* e, jobject, jshor
     int sc = g.srcCh;
     int frames = n / sc;
     int sub = g.cur.sub;
+    float gain = g.gain;
+    bool scale = gain < 0.9999f;
     std::vector<uint8_t> o((size_t)frames * g.fb);
     size_t k = 0;
     auto put = [&](int16_t v) {
+        if (scale) v = (int16_t)lrintf(v * gain);
         uint8_t lo = v & 0xff, hi = (v >> 8) & 0xff;
         if (sub == 3) o[k++] = 0;
         else if (sub == 4) { o[k++] = 0; o[k++] = 0; }
@@ -271,6 +288,16 @@ JNIEXPORT void JNICALL Java_com_kngen_uac_Native_write(JNIEnv* e, jobject, jshor
     }
     e->ReleaseShortArrayElements(a, s, JNI_ABORT);
     push(o);
+}
+
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolume(JNIEnv*, jobject, jfloat v) {
+    g.gain = v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_flush(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> l(g.mu);
+    g.head = g.tail = g.count = 0;
+    g.cv.notify_all();
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_drain(JNIEnv*, jobject) {
