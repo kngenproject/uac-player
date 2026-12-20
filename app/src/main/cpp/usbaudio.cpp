@@ -40,8 +40,13 @@ static struct {
 
 static jstring J(JNIEnv* e, const std::string& s) { return e->NewStringUTF(s.c_str()); }
 static std::string E(const char* w, int r) { return std::string("ERR ") + w + ": " + libusb_error_name(r); }
+
 static std::string info() {
-    return "OK " + std::to_string(g.rate) + " Hz / " + std::to_string(g.cur.sub * 8) + " bit";
+    int outBits = g.cur.bits > 0 ? g.cur.bits : (g.cur.sub * 8);
+    int slotBits = g.cur.sub * 8;
+    long long kbps = ((long long)g.rate * 2 * outBits + 500) / 1000;
+    return "OK|" + std::to_string(g.rate) + "|" + std::to_string(outBits) + "|" +
+           std::to_string(slotBits) + "|" + std::to_string(kbps);
 }
 
 static void parse(libusb_config_descriptor* cfg) {
@@ -195,7 +200,7 @@ extern "C" {
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jint fd) {
     closeAll();
     g.abort = false;
-    libusb_set_option(nullptr, (libusb_option)2);  // NO_DEVICE_DISCOVERY
+    libusb_set_option(nullptr, (libusb_option)2);
     int r = libusb_init(&g.ctx);
     if (r) return J(e, E("init", r));
     r = libusb_wrap_sys_device(g.ctx, (intptr_t)dup(fd), &g.h);
@@ -212,17 +217,29 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jin
 }
 
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, jint rate, jint ch) {
-    if (g.configured && g.rate == rate) {  // rate sama: lanjut tanpa putus (gapless)
+    if (g.configured && g.rate == rate) {
         g.srcCh = ch < 1 ? 1 : ch;
         return J(e, info());
     }
     stopStream();
     const Alt* best = nullptr;
-    for (int sub : {2, 3, 4}) {
-        for (const Alt& a : g.alts) if (a.ch == 2 && a.sub == sub) { best = &a; break; }
+    bool hasStereo = false;
+    // Prioritaskan 24-bit (sub=3) / 32-bit (sub=4) sebelum 16-bit (sub=2) yang muat maxpkt
+    for (int sub : {3, 4, 2}) {
+        for (const Alt& a : g.alts) {
+            if (a.ch != 2) continue;
+            hasStereo = true;
+            if (a.sub != sub) continue;
+            int sh = std::min(std::max(a.interval - 1, 0), 15);
+            int pps = std::max(1, (g.speed >= LIBUSB_SPEED_HIGH ? 8000 : 1000) >> sh);
+            int need = ((rate + pps - 1) / pps) * (a.sub * 2);
+            if (need <= a.maxpkt) { best = &a; break; }
+        }
         if (best) break;
     }
-    if (!best) return J(e, "ERR tidak ada alt stereo");
+    if (!hasStereo) return J(e, "ERR tidak ada alt stereo");
+    if (!best) return J(e, "ERR rate " + std::to_string(rate) + " Hz terlalu tinggi untuk DAC ini");
+
     g.cur = *best;
     g.rate = rate;
     g.srcCh = ch < 1 ? 1 : ch;
@@ -230,8 +247,6 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     int sh = std::min(std::max(g.cur.interval - 1, 0), 15);
     g.pps = std::max(1, (g.speed >= LIBUSB_SPEED_HIGH ? 8000 : 1000) >> sh);
     g.np = std::max(1, g.pps / 200);
-    int need = ((rate + g.pps - 1) / g.pps) * g.fb;
-    if (need > g.cur.maxpkt) return J(e, "ERR rate " + std::to_string(rate) + " Hz terlalu tinggi untuk alt ini");
 
     int r;
     if (g.acIntf >= 0) libusb_claim_interface(g.h, g.acIntf);
@@ -255,7 +270,7 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     {
         std::lock_guard<std::mutex> l(g.mu);
         g.ring.assign((size_t)rate * g.fb, 0);
-        g.cap = (size_t)(rate / 4) * g.fb;  // buffer 250 ms: volume/seek responsif
+        g.cap = (size_t)(rate / 4) * g.fb;
         g.head = g.tail = g.count = 0;
     }
     g.configured = true;
@@ -273,12 +288,17 @@ JNIEXPORT void JNICALL Java_com_kngen_uac_Native_write(JNIEnv* e, jobject, jshor
     std::vector<uint8_t> o((size_t)frames * g.fb);
     size_t k = 0;
     auto put = [&](int16_t v) {
-        if (scale) v = (int16_t)lrintf(v * gain);
-        uint8_t lo = v & 0xff, hi = (v >> 8) & 0xff;
-        if (sub == 3) o[k++] = 0;
-        else if (sub == 4) { o[k++] = 0; o[k++] = 0; }
-        o[k++] = lo;
-        o[k++] = hi;
+        if (sub == 2) {
+            int16_t out = scale ? (int16_t)lrintf(v * gain) : v;
+            o[k++] = out & 0xff;
+            o[k++] = (out >> 8) & 0xff;
+        } else {
+            int32_t v24 = scale ? (int32_t)lrintf((float)v * 256.0f * gain) : ((int32_t)v << 8);
+            if (sub == 4) o[k++] = 0;
+            o[k++] = v24 & 0xff;
+            o[k++] = (v24 >> 8) & 0xff;
+            o[k++] = (v24 >> 16) & 0xff;
+        }
     };
     for (int f = 0; f < frames; f++) {
         int16_t l = s[f * sc];
