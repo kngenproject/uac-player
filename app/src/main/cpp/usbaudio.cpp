@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -15,6 +16,9 @@
 #include <chrono>
 
 struct Alt { int intf, alt, ep, maxpkt, interval, sub, bits, ch; };
+
+static constexpr int SPEC_N = 256;
+static constexpr int SPEC_BANDS = 16;
 
 static struct {
     libusb_context* ctx = nullptr;
@@ -32,6 +36,10 @@ static struct {
     std::condition_variable cv;
     std::vector<libusb_transfer*> tr;
     std::atomic<int> active{0}, volPct{100}, peakL{0}, peakR{0};
+    std::atomic<uint64_t> specLo{0}, specHi{0};
+    float goertzelCoeff[SPEC_BANDS]{};
+    float specWin[SPEC_N]{};
+    int specPos = 0;
     std::atomic<bool> running{false}, abort{false};
     std::atomic<float> gain{1.0f};
     bool streaming = false;
@@ -41,6 +49,59 @@ static struct {
 
 static jstring J(JNIEnv* e, const std::string& s) { return e->NewStringUTF(s.c_str()); }
 static std::string E(const char* w, int r) { return std::string("ERR ") + w + ": " + libusb_error_name(r); }
+
+static void initGoertzel(int rate) {
+    static const float freqs[SPEC_BANDS] = {
+        50.f, 80.f, 125.f, 200.f, 315.f, 500.f, 800.f, 1250.f,
+        2000.f, 3150.f, 4500.f, 6300.f, 8500.f, 11000.f, 13500.f, 16000.f
+    };
+    float sr = rate > 0 ? (float)rate : 44100.f;
+    float nyq = sr * 0.46f;
+    for (int b = 0; b < SPEC_BANDS; b++) {
+        float f = std::min(freqs[b], nyq);
+        float k = std::max(1.0f, std::round((SPEC_N * f) / sr));
+        float w = (2.0f * (float)M_PI * k) / (float)SPEC_N;
+        g.goertzelCoeff[b] = 2.0f * std::cos(w);
+    }
+    g.specPos = 0;
+}
+
+static void pushSpectrumWindow() {
+    uint8_t vals[SPEC_BANDS];
+    for (int b = 0; b < SPEC_BANDS; b++) {
+        float c = g.goertzelCoeff[b];
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+        for (int n = 0; n < SPEC_N; n++) {
+            s0 = g.specWin[n] + c * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        float power = s1 * s1 + s2 * s2 - c * s1 * s2;
+        float mag = std::sqrt(std::max(0.f, power)) / (SPEC_N * 0.35f);
+        float db = mag > 1e-5f ? 20.0f * std::log10(mag) : -60.0f;
+        int norm = (int)std::lround(((db + 48.0f) / 48.0f) * 255.0f);
+        vals[b] = (uint8_t)std::max(0, std::min(255, norm));
+    }
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 8; i++) {
+        lo |= ((uint64_t)vals[i]) << (i * 8);
+        hi |= ((uint64_t)vals[i + 8]) << (i * 8);
+    }
+    auto mergeMax = [](std::atomic<uint64_t>& dst, uint64_t incoming) {
+        uint64_t cur = dst.load(std::memory_order_relaxed);
+        while (true) {
+            uint64_t merged = 0;
+            for (int i = 0; i < 8; i++) {
+                uint64_t a = (cur >> (i * 8)) & 0xFFULL;
+                uint64_t b = (incoming >> (i * 8)) & 0xFFULL;
+                merged |= (a > b ? a : b) << (i * 8);
+            }
+            if (merged == cur || dst.compare_exchange_weak(cur, merged, std::memory_order_relaxed)) break;
+        }
+    };
+    mergeMax(g.specLo, lo);
+    mergeMax(g.specHi, hi);
+}
 
 static std::string info() {
     int outBits = g.cur.bits > 0 ? g.cur.bits : (g.cur.sub * 8);
@@ -181,6 +242,9 @@ static void stopStream() {
     g.configured = false;
     g.peakL = 0;
     g.peakR = 0;
+    g.specLo = 0;
+    g.specHi = 0;
+    g.specPos = 0;
     std::lock_guard<std::mutex> l(g.mu);
     g.head = g.tail = g.count = 0;
 }
@@ -304,6 +368,14 @@ static void writePcm(const uint8_t* raw, int len, int enc) {
         int ar = std::abs(r >> 16);
         if (al > maxL) maxL = al;
         if (ar > maxR) maxR = ar;
+
+        float mono = ((float)(l >> 16) + (float)(r >> 16)) * (0.5f / 32768.0f);
+        g.specWin[g.specPos++] = mono;
+        if (g.specPos >= SPEC_N) {
+            pushSpectrumWindow();
+            g.specPos = 0;
+        }
+
         put32(l);
         put32(r);
     }
@@ -372,6 +444,7 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     int sh = std::min(std::max(g.cur.interval - 1, 0), 15);
     g.pps = std::max(1, (g.speed >= LIBUSB_SPEED_HIGH ? 8000 : 1000) >> sh);
     g.np = std::max(1, g.pps / 200);
+    initGoertzel(rate);
 
     int r;
     {
@@ -424,6 +497,14 @@ JNIEXPORT jint JNICALL Java_com_kngen_uac_Native_peaks(JNIEnv*, jobject) {
     int l = g.peakL.exchange(0, std::memory_order_relaxed) & 0xFFFF;
     int r = g.peakR.exchange(0, std::memory_order_relaxed) & 0xFFFF;
     return (jint)((r << 16) | l);
+}
+
+JNIEXPORT jlong JNICALL Java_com_kngen_uac_Native_spectrumLo(JNIEnv*, jobject) {
+    return (jlong)g.specLo.exchange(0, std::memory_order_relaxed);
+}
+
+JNIEXPORT jlong JNICALL Java_com_kngen_uac_Native_spectrumHi(JNIEnv*, jobject) {
+    return (jlong)g.specHi.exchange(0, std::memory_order_relaxed);
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolumePercent(JNIEnv*, jobject, jint pct) {
