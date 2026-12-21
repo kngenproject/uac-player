@@ -51,11 +51,9 @@ object Native {
     init { System.loadLibrary("uac") }
     external fun open(fd: Int): String
     external fun start(rate: Int, ch: Int, srcBits: Int): String
-    external fun writeDirect(buf: ByteBuffer, off: Int, len: Int, encoding: Int)
-    external fun writeBytes(arr: ByteArray, len: Int, encoding: Int)
-    external fun stats(): String
+    external fun writeDirect(buf: ByteBuffer, off: Int, len: Int, enc: Int)
+    external fun writeBytes(arr: ByteArray, len: Int, enc: Int)
     external fun setVolumePercent(pct: Int)
-    external fun hasHwVolume(): Boolean
     external fun flush()
     external fun drain()
     external fun abort()
@@ -63,22 +61,26 @@ object Native {
     external fun close()
 }
 
-class Track(val name: String, val uri: Uri, val size: Long = 0L)
+class Track(val name: String, val folder: String, val uri: Uri, val size: Long = 0L)
+
+sealed class ListRow {
+    class Header(val folder: String, val count: Int, val collapsed: Boolean) : ListRow()
+    class Item(val trackIdx: Int) : ListRow()
+}
 
 class MainActivity : Activity() {
     private val ACT = "com.kngen.uac.USB"
-    private val BG = 0xFF0B0D11.toInt()
-    private val CARD = 0xFF141820.toInt()
-    private val CARD_HI = 0xFF1E2430.toInt()
-    private val BORDER = 0xFF283040.toInt()
-    private val ACC = 0xFFF59E0B.toInt()
-    private val ACC_DIM = 0x2DF59E0B
-    private val GREEN = 0xFF10B981.toInt()
-    private val BLUE = 0xFF38BDF8.toInt()
-    private val RED = 0xFFEF4444.toInt()
-    private val TXT_PRI = 0xFFF8FAFC.toInt()
-    private val TXT_SEC = 0xFF94A3B8.toInt()
-    private val TXT_MUTED = 0xFF64748B.toInt()
+    private val BG = 0xFF0E0F12.toInt()
+    private val CARD = 0xFF17191E.toInt()
+    private val CARD_HI = 0xFF21242C.toInt()
+    private val BORDER = 0xFF2A2D37.toInt()
+    private val ACC = 0xFFF5A623.toInt()
+    private val ACC_DIM = 0x33F5A623
+    private val GREEN = 0xFF34D399.toInt()
+    private val RED = 0xFFF87171.toInt()
+    private val TXT_PRI = 0xFFF3F4F6.toInt()
+    private val TXT_SEC = 0xFF9CA3AF.toInt()
+    private val TXT_MUTED = 0xFF6B7280.toInt()
     private val EXT = Regex("\\.(mp3|flac|wav|ogg|opus|m4a|aac|wma|aiff?|alac)$", RegexOption.IGNORE_CASE)
 
     private lateinit var um: UsbManager
@@ -88,10 +90,8 @@ class MainActivity : Activity() {
     private lateinit var tvBpBadge: TextView
     private lateinit var tvTrackIdx: TextView
     private lateinit var tvTitle: TextView
-    private lateinit var tvSubMeta: TextView
-    private lateinit var tvSrcNode: TextView
-    private lateinit var tvUsbNode: TextView
-    private lateinit var tvDacNode: TextView
+    private lateinit var tvSrcSpec: TextView
+    private lateinit var tvDacSpec: TextView
     private lateinit var tvMsg: TextView
     private lateinit var tvElapsed: TextView
     private lateinit var tvTotal: TextView
@@ -107,9 +107,10 @@ class MainActivity : Activity() {
     private lateinit var list: ListView
     private lateinit var adapter: ArrayAdapter<String>
 
-    private val allTracks = ArrayList<Track>()
-    private val filteredIdx = ArrayList<Int>()
-    private val names = ArrayList<String>()
+    private val tracks = ArrayList<Track>()
+    private val rows = ArrayList<ListRow>()
+    private val labels = ArrayList<String>()
+    private val collapsedFolders = HashSet<String>()
 
     @Volatile private var cur = -1
     @Volatile private var playing = false
@@ -118,10 +119,11 @@ class MainActivity : Activity() {
     @Volatile private var seekUs = -1L
     @Volatile private var posUs = 0L
     @Volatile private var durUs = 0L
-    @Volatile private var srcInfo = "Menunggu file audio"
-    @Volatile private var dacInfo = "Menunggu USB DAC"
+    @Volatile private var srcSpec = "Siap memutar"
+    @Volatile private var dacOutSpec = "Output DAC: Menunggu playback"
+    @Volatile private var dacActive = false
     @Volatile private var nativeBp = true
-    @Volatile private var hwVolActive = false
+    @Volatile private var hwVol = false
     private var shuffle = false
     private var repeatMode = 0
     private var dragging = false
@@ -136,14 +138,14 @@ class MainActivity : Activity() {
                 ACT -> {
                     if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                         if (pendingIdx >= 0) startSession(pendingIdx)
-                    } else say("Izin USB DAC ditolak")
+                    } else say("Izin USB ditolak")
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> refreshDacStatus()
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     refreshDacStatus()
                     if (findDac() == null && playing) {
                         stopPlay()
-                        say("USB DAC terputus")
+                        say("DAC terputus")
                     }
                 }
             }
@@ -159,36 +161,23 @@ class MainActivity : Activity() {
                 tvElapsed.text = fmt(posUs)
                 tvTotal.text = fmt(durUs)
             }
-            tvSrcNode.text = srcInfo
-            tvDacNode.text = dacInfo
+            tvSrcSpec.text = srcSpec
+            tvDacSpec.text = dacOutSpec
 
-            if (playing) {
-                val st = Native.stats().split("|")
-                val fill = st.getOrNull(0)?.toIntOrNull() ?: 0
-                val ur = st.getOrNull(1)?.toIntOrNull() ?: 0
-                tvUsbNode.text = if (ur == 0) "ISO LOCK · BUF $fill%" else "ISO SYNC · BUF $fill% (UR:$ur)"
-                tvUsbNode.setTextColor(if (ur == 0) GREEN else ACC)
-            } else {
-                tvUsbNode.text = "DIRECT LIBUSB • IDLE"
-                tvUsbNode.setTextColor(TXT_SEC)
-            }
-
-            val isHw = playing && hwVolActive
+            val isHw = dacActive && hwVol
             tvVolMode.text = if (isHw) "HW" else "DSP"
             tvVolMode.setTextColor(if (isHw) GREEN else TXT_SEC)
 
-            val volBp = (sbVol.progress == 100) || isHw
-            val fullBp = volBp && nativeBp
+            val bp = ((sbVol.progress == 100) || isHw) && nativeBp
             tvBpBadge.text = when {
-                fullBp && isHw && sbVol.progress < 100 -> "★ BIT-PERFECT (HW VOL)"
-                fullBp -> "★ BIT-PERFECT"
-                volBp -> "BIT-EXACT VOL"
+                bp && isHw && sbVol.progress < 100 -> "BIT-PERFECT (HW)"
+                bp -> "BIT-PERFECT"
                 else -> "DSP VOL ${sbVol.progress}%"
             }
-            tvBpBadge.setTextColor(if (fullBp) ACC else TXT_SEC)
-            tvBpBadge.background = pill(if (fullBp) ACC_DIM else CARD_HI, 8, if (fullBp) ACC else BORDER)
+            tvBpBadge.setTextColor(if (bp) ACC else TXT_SEC)
+            tvBpBadge.background = pill(if (bp) ACC_DIM else CARD_HI, 8, if (bp) ACC else BORDER)
             btnPlay.text = if (playing && !paused) "❚❚" else "▶"
-            ui.postDelayed(this, 250)
+            ui.postDelayed(this, 300)
         }
     }
 
@@ -230,13 +219,16 @@ class MainActivity : Activity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.statusBarColor = BG
-        window.navigationBarColor = BG
-
         um = getSystemService(USB_SERVICE) as UsbManager
         sp = getSharedPreferences("uac", MODE_PRIVATE)
         shuffle = sp.getBoolean("shuffle", false)
         repeatMode = sp.getInt("repeat", 0)
+
+        // Migrasi penyimpanan single-folder lama ke multi-folder
+        sp.getString("tree", null)?.let { oldTree ->
+            val set = HashSet(sp.getStringSet("trees", emptySet()) ?: emptySet())
+            if (set.add(oldTree)) sp.edit().putStringSet("trees", set).remove("tree").apply()
+        }
 
         val filter = IntentFilter().apply {
             addAction(ACT)
@@ -251,10 +243,10 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(dp(12), dp(12), dp(12), dp(8))
+            setPadding(dp(12), dp(28), dp(12), dp(8))
         }
 
-        // 1. Header Status DAC + Quick 100% Button
+        // 1. Header Status DAC + Quick Bit-Perfect Button
         val dacBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -267,23 +259,23 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         val btn100 = TextView(this).apply {
-            text = "100% MAX"
+            text = "100% BP"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ACC)
             background = pill(ACC_DIM, 8, ACC)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener {
                 sbVol.progress = 100
                 applyVol(100)
-                say("Volume diatur ke 100% (0 dB)")
+                say("Volume 100% (Bit-Perfect)")
             }
         }
         dacBar.addView(tvDacDot)
         dacBar.addView(tvDac, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         dacBar.addView(btn100)
 
-        // 2. Now Playing & 3-Stage Signal Path Card
+        // 2. Now Playing & Audio Signal Path Card
         val playerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 16, BORDER)
@@ -296,9 +288,9 @@ class MainActivity : Activity() {
         }
         tvTrackIdx = txt(11f, TXT_SEC, true).apply { text = "PLAYLIST KOSONG" }
         tvBpBadge = txt(10f, ACC, true).apply {
-            text = "★ BIT-PERFECT"
+            text = "BIT-PERFECT"
             background = pill(ACC_DIM, 8, ACC)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setPadding(dp(7), dp(2), dp(7), dp(2))
         }
         topMeta.addView(tvTrackIdx, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         topMeta.addView(tvBpBadge)
@@ -306,14 +298,8 @@ class MainActivity : Activity() {
         tvTitle = txt(18f, TXT_PRI, true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            text = "Pilih Folder atau File Audio"
-            setPadding(0, dp(4), 0, dp(2))
-        }
-        tvSubMeta = txt(11f, TXT_SEC).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            text = "Mendukung FLAC, WAV, ALAC, MP3, AAC, OGG, OPUS"
-            setPadding(0, 0, 0, dp(8))
+            text = "Tambah Folder Musik"
+            setPadding(0, dp(4), 0, dp(6))
         }
 
         val signalBox = LinearLayout(this).apply {
@@ -321,34 +307,19 @@ class MainActivity : Activity() {
             background = pill(BG, 10, BORDER)
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        fun nodeRow(tag: String, tagColor: Int, initial: String): Pair<LinearLayout, TextView> {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val badge = txt(10f, tagColor, true).apply {
-                text = tag
-                setPadding(0, 0, dp(8), 0)
-            }
-            val valTv = txt(11f, TXT_PRI, true).apply {
-                text = initial
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            row.addView(badge, LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT))
-            row.addView(valTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            return Pair(row, valTv)
+        tvSrcSpec = txt(11f, TXT_SEC).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            text = srcSpec
         }
-        val (rSrc, tSrc) = nodeRow("SRC", BLUE, srcInfo)
-        val (rUsb, tUsb) = nodeRow("USB", TXT_SEC, "DIRECT LIBUSB • IDLE")
-        val (rDac, tDac) = nodeRow("DAC", GREEN, dacInfo)
-        rUsb.setPadding(0, dp(3), 0, dp(3))
-        tvSrcNode = tSrc
-        tvUsbNode = tUsb
-        tvDacNode = tDac
-        signalBox.addView(rSrc)
-        signalBox.addView(rUsb)
-        signalBox.addView(rDac)
+        tvDacSpec = txt(12f, GREEN, true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            text = dacOutSpec
+            setPadding(0, dp(2), 0, 0)
+        }
+        signalBox.addView(tvSrcSpec)
+        signalBox.addView(tvDacSpec)
 
         tvMsg = txt(11f, TXT_MUTED).apply {
             maxLines = 1
@@ -373,38 +344,35 @@ class MainActivity : Activity() {
         }
 
         val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tvElapsed = txt(11f, TXT_SEC).apply { text = "0:00"; typeface = Typeface.MONOSPACE }
-        tvTotal = txt(11f, TXT_SEC).apply { text = "0:00"; gravity = Gravity.END; typeface = Typeface.MONOSPACE }
+        tvElapsed = txt(11f, TXT_SEC).apply { text = "0:00" }
+        tvTotal = txt(11f, TXT_SEC).apply { text = "0:00"; gravity = Gravity.END }
         timeRow.addView(tvElapsed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         timeRow.addView(tvTotal, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         btnShuffle = btn("🔀") {
             shuffle = !shuffle
             sp.edit().putBoolean("shuffle", shuffle).apply()
-            updateModeButtons()
-            say(if (shuffle) "Acak (Shuffle) aktif" else "Acak (Shuffle) mati")
+            updateModeBtns()
+            say(if (shuffle) "Shuffle aktif" else "Shuffle mati")
         }
-        val bPrev = btn("⏮") { prevTrack() }
-        val bRew = btn("-10") { seekRelative(-10_000_000L) }
-        btnPlay = btn("▶", true) { togglePlay() }
-        val bFwd = btn("+10") { seekRelative(10_000_000L) }
-        val bNext = btn("⏭") { nextTrack() }
         btnRepeat = btn("🔁") {
             repeatMode = (repeatMode + 1) % 3
             sp.edit().putInt("repeat", repeatMode).apply()
-            updateModeButtons()
-            say(when (repeatMode) {
-                1 -> "Ulangi Semua (Repeat All)"
-                2 -> "Ulangi 1 Lagu (Repeat One)"
-                else -> "Ulangi Mati"
-            })
+            updateModeBtns()
+            say(when (repeatMode) { 1 -> "Repeat Semua"; 2 -> "Repeat 1 Lagu"; else -> "Repeat Mati" })
         }
-        updateModeButtons()
+        updateModeBtns()
 
+        btnPlay = btn("▶", true) { togglePlay() }
         val ctrl = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, 0)
         }
+        val bPrev = btn("⏮") { prevTrack() }
+        val bRew = btn("-10") { seekRelative(-10_000_000L) }
+        val bFwd = btn("+10") { seekRelative(10_000_000L) }
+        val bNext = btn("⏭") { nextTrack() }
+
         listOf(
             btnShuffle to 0.85f,
             bPrev to 0.95f,
@@ -421,32 +389,23 @@ class MainActivity : Activity() {
 
         playerCard.addView(topMeta)
         playerCard.addView(tvTitle)
-        playerCard.addView(tvSubMeta)
         playerCard.addView(signalBox)
         playerCard.addView(tvMsg)
         playerCard.addView(sbPos)
         playerCard.addView(timeRow)
         playerCard.addView(ctrl)
 
-        // 3. Hardware/DSP Volume & Source Picker Card
+        // 3. Volume & Library Controls Card
         val toolCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 14, BORDER)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        tvVolMode = txt(10f, TXT_SEC, true).apply {
-            text = "DSP"
-            gravity = Gravity.CENTER
-        }
-        val bVolDown = btn("−") {
-            sbVol.progress = (sbVol.progress - 2).coerceIn(0, 100)
-            applyVol(sbVol.progress)
-        }
-        val bVolUp = btn("+") {
-            sbVol.progress = (sbVol.progress + 2).coerceIn(0, 100)
-            applyVol(sbVol.progress)
-        }
+        tvVolMode = txt(11f, TXT_SEC, true).apply { text = "DSP" }
+        tvVol = txt(12f, TXT_PRI, true).apply { gravity = Gravity.END }
+        val bVolDec = btn("-") { sbVol.progress = (sbVol.progress - 2).coerceIn(0, 100) }
+        val bVolInc = btn("+") { sbVol.progress = (sbVol.progress + 2).coerceIn(0, 100) }
         sbVol = SeekBar(this).apply {
             max = 100
             tint(this)
@@ -457,14 +416,13 @@ class MainActivity : Activity() {
                 override fun onStopTrackingTouch(sb: SeekBar) {}
             })
         }
-        tvVol = txt(12f, TXT_PRI, true).apply { gravity = Gravity.END; typeface = Typeface.MONOSPACE }
         val volRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(tvVolMode, LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(bVolDown, LinearLayout.LayoutParams(dp(32), dp(30)))
+            addView(tvVolMode, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(bVolDec, LinearLayout.LayoutParams(dp(32), dp(30)))
             addView(sbVol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(bVolUp, LinearLayout.LayoutParams(dp(32), dp(30)))
+            addView(bVolInc, LinearLayout.LayoutParams(dp(32), dp(30)))
             addView(tvVol, LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         applyVol(sbVol.progress)
@@ -473,44 +431,46 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, 0)
         }
-        val bFolder = btn("📁 Pilih Folder") {
+        val bAddFolder = btn("+ Folder") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 2)
         }
-        val bFile = btn("🎵 Pilih File") {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "audio/*"
-                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            }, 1)
+        val bScan = btn("🔄 Scan") { scanAllFolders(keepPlayback = true) }
+        val bClear = btn("🗑 Hapus") {
+            stopPlay()
+            sp.edit().remove("trees").remove("last_uri").apply()
+            applyLibrary(emptyList(), keepPlayback = false)
+            say("Daftar folder dikosongkan")
         }
-        val bStop = btn("■ Stop") { stopPlay(); say("Playback dihentikan") }
+        val bStop = btn("■ Stop") { stopPlay(); say("Berhenti") }
 
-        pickRow.addView(bFolder, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply {
-            setMargins(0, 0, dp(4), 0)
-        })
-        pickRow.addView(bFile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            setMargins(dp(2), 0, dp(4), 0)
-        })
-        pickRow.addView(bStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f))
+        listOf(
+            bAddFolder to 1.15f,
+            bScan to 0.95f,
+            bClear to 0.9f,
+            bStop to 0.85f
+        ).forEach { (v, w) ->
+            pickRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            })
+        }
 
         toolCard.addView(volRow)
         toolCard.addView(pickRow)
 
-        // 4. Playlist Card with Search Filter
+        // 4. Grouped Playlist Card + Search
         val listCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 14, BORDER)
             setPadding(dp(10), dp(8), dp(10), dp(4))
         }
-
-        val listTopRow = LinearLayout(this).apply {
+        val listHdrRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(4), dp(6))
         }
         tvListHdr = txt(11f, TXT_SEC, true).apply { text = "DAFTAR PUTAR (0)" }
         etSearch = EditText(this).apply {
-            hint = "Cari lagu…"
+            hint = "Cari lagu / folder…"
             setHintTextColor(TXT_MUTED)
             setTextColor(TXT_PRI)
             textSize = 12f
@@ -518,28 +478,34 @@ class MainActivity : Activity() {
             background = pill(BG, 8, BORDER)
             setPadding(dp(10), dp(5), dp(10), dp(5))
             addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    applyFilter(s?.toString() ?: "")
-                }
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { rebuildRows() }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        listTopRow.addView(tvListHdr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        listTopRow.addView(etSearch, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
+        listHdrRow.addView(tvListHdr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        listHdrRow.addView(etSearch, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, names) {
+        adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels) {
             override fun getView(p: Int, v: View?, par: ViewGroup): View {
                 val t = super.getView(p, v, par) as TextView
-                val realIdx = filteredIdx.getOrNull(p) ?: -1
-                val active = realIdx == cur
-                t.setTextColor(if (active) ACC else TXT_PRI)
-                t.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-                t.setBackgroundColor(if (active) ACC_DIM else Color.TRANSPARENT)
-                t.textSize = 13f
+                val row = rows.getOrNull(p)
                 t.maxLines = 1
                 t.ellipsize = TextUtils.TruncateAt.END
-                t.setPadding(dp(8), dp(10), dp(8), dp(10))
+                if (row is ListRow.Header) {
+                    t.setTextColor(GREEN)
+                    t.setTypeface(null, Typeface.BOLD)
+                    t.setBackgroundColor(BG)
+                    t.textSize = 12f
+                    t.setPadding(dp(8), dp(7), dp(8), dp(7))
+                } else if (row is ListRow.Item) {
+                    val active = row.trackIdx == cur
+                    t.setTextColor(if (active) ACC else TXT_PRI)
+                    t.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                    t.setBackgroundColor(if (active) ACC_DIM else Color.TRANSPARENT)
+                    t.textSize = 13f
+                    t.setPadding(dp(14), dp(9), dp(8), dp(9))
+                }
                 return t
             }
         }
@@ -548,11 +514,17 @@ class MainActivity : Activity() {
             divider = ColorDrawable(BORDER)
             dividerHeight = 1
             setOnItemClickListener { _, _, p, _ ->
-                val realIdx = filteredIdx.getOrNull(p) ?: return@setOnItemClickListener
-                playIndex(realIdx)
+                when (val r = rows.getOrNull(p)) {
+                    is ListRow.Header -> {
+                        if (!collapsedFolders.add(r.folder)) collapsedFolders.remove(r.folder)
+                        rebuildRows()
+                    }
+                    is ListRow.Item -> playIndex(r.trackIdx)
+                    null -> {}
+                }
             }
         }
-        listCard.addView(listTopRow)
+        listCard.addView(listHdrRow)
         listCard.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val gap = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) } }
@@ -562,7 +534,16 @@ class MainActivity : Activity() {
         root.addView(listCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
         setContentView(root)
 
-        sp.getString("tree", null)?.let { try { loadFolder(Uri.parse(it)) } catch (_: Exception) {} }
+        scanAllFolders(keepPlayback = false)
+    }
+
+    @Deprecated("Back ke background agar audio & playlist tidak hilang")
+    override fun onBackPressed() {
+        if (playing) {
+            moveTaskToBack(true)
+        } else {
+            super.onBackPressed()
+        }
     }
 
     override fun onResume() {
@@ -578,34 +559,14 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(rx)
-        stopPlay()
+        try { unregisterReceiver(rx) } catch (_: Exception) {}
+        if (isFinishing) stopPlay()
     }
 
     override fun onKeyDown(k: Int, e: KeyEvent?): Boolean {
-        when (k) {
-            KeyEvent.KEYCODE_VOLUME_UP -> {
-                sbVol.progress = (sbVol.progress + 4).coerceIn(0, 100)
-                applyVol(sbVol.progress)
-                return true
-            }
-            KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                sbVol.progress = (sbVol.progress - 4).coerceIn(0, 100)
-                applyVol(sbVol.progress)
-                return true
-            }
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
-                togglePlay()
-                return true
-            }
-            KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                nextTrack()
-                return true
-            }
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                prevTrack()
-                return true
-            }
+        if (k == KeyEvent.KEYCODE_VOLUME_UP || k == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            sbVol.progress = (sbVol.progress + if (k == KeyEvent.KEYCODE_VOLUME_UP) 4 else -4).coerceIn(0, 100)
+            return true
         }
         return super.onKeyDown(k, e)
     }
@@ -616,28 +577,18 @@ class MainActivity : Activity() {
         if (res != RESULT_OK || d == null) return
         if (req == 2) {
             val t = d.data ?: return
-            contentResolver.takePersistableUriPermission(t, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            sp.edit().putString("tree", t.toString()).apply()
-            loadFolder(t)
-        } else if (req == 1) {
-            val l = ArrayList<Track>()
-            val cd = d.clipData
-            if (cd != null) {
-                for (i in 0 until cd.itemCount) {
-                    val u = cd.getItemAt(i).uri
-                    val meta = metaOf(u)
-                    l.add(Track(meta.first, u, meta.second))
-                }
-            } else d.data?.let {
-                val meta = metaOf(it)
-                l.add(Track(meta.first, it, meta.second))
-            }
-            setTracks(l)
+            try {
+                contentResolver.takePersistableUriPermission(t, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {}
+            val set = HashSet(sp.getStringSet("trees", emptySet()) ?: emptySet())
+            set.add(t.toString())
+            sp.edit().putStringSet("trees", set).apply()
+            scanAllFolders(keepPlayback = playing)
         }
     }
 
     // ---------- helpers ----------
-    private fun updateModeButtons() {
+    private fun updateModeBtns() {
         btnShuffle.setTextColor(if (shuffle) ACC else TXT_SEC)
         btnShuffle.background = pill(if (shuffle) ACC_DIM else CARD_HI, 10, if (shuffle) ACC else BORDER)
         btnRepeat.text = if (repeatMode == 2) "🔂" else "🔁"
@@ -649,7 +600,7 @@ class MainActivity : Activity() {
         val d = findDac()
         if (d == null) {
             tvDacDot.setTextColor(RED)
-            tvDac.text = "USB DAC tidak terdeteksi — hubungkan OTG DAC"
+            tvDac.text = "USB DAC tidak terdeteksi"
         } else {
             tvDacDot.setTextColor(GREEN)
             val name = d.productName ?: d.deviceName
@@ -662,12 +613,6 @@ class MainActivity : Activity() {
     private fun fmt(us: Long): String {
         val s = (us / 1_000_000).coerceAtLeast(0L)
         return "%d:%02d".format(s / 60, s % 60)
-    }
-
-    private fun fmtSize(bytes: Long): String = when {
-        bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
-        bytes >= 1024 -> "${bytes / 1024} KB"
-        else -> "$bytes B"
     }
 
     private fun fmtRate(hz: Int): String =
@@ -685,23 +630,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun metaOf(u: Uri): Pair<String, Long> {
-        var name: String? = null
-        var size = 0L
-        try {
-            contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-                if (it.moveToFirst()) {
-                    name = it.getString(0)
-                    if (!it.isNull(1)) size = it.getLong(1)
-                }
-            }
-        } catch (_: Exception) {}
-        return Pair(name ?: u.lastPathSegment ?: "audio", size)
+    private fun folderTitleOf(tree: Uri): String {
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(tree)
+            docId.substringAfterLast(':').substringAfterLast('/').ifEmpty { "Folder" }
+        } catch (_: Exception) {
+            "Folder"
+        }
     }
 
-    private fun scan(tree: Uri): List<Track> {
+    private fun scanTree(tree: Uri): List<Track> {
         val out = ArrayList<Track>()
-        fun walk(docId: String) {
+        val rootName = folderTitleOf(tree)
+        fun walk(docId: String, folderLabel: String) {
             val ch = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
             contentResolver.query(ch, arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -714,115 +655,154 @@ class MainActivity : Activity() {
                     val n = c.getString(1) ?: ""
                     val m = c.getString(2) ?: ""
                     val sz = if (!c.isNull(3)) c.getLong(3) else 0L
-                    if (m == DocumentsContract.Document.MIME_TYPE_DIR) walk(id)
-                    else if (m.startsWith("audio/") || EXT.containsMatchIn(n))
-                        out.add(Track(n, DocumentsContract.buildDocumentUriUsingTree(tree, id), sz))
+                    if (m == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        walk(id, n.ifEmpty { folderLabel })
+                    } else if (m.startsWith("audio/") || EXT.containsMatchIn(n)) {
+                        out.add(Track(n, folderLabel, DocumentsContract.buildDocumentUriUsingTree(tree, id), sz))
+                    }
                 }
             }
         }
-        walk(DocumentsContract.getTreeDocumentId(tree))
-        return out.sortedWith { a, b -> a.name.compareTo(b.name, true) }
+        walk(DocumentsContract.getTreeDocumentId(tree), rootName)
+        return out
     }
 
-    private fun loadFolder(t: Uri) {
-        say("Memindai folder audio…")
+    private fun scanAllFolders(keepPlayback: Boolean) {
+        val saved = sp.getStringSet("trees", emptySet())?.toList().orEmpty()
+        if (saved.isEmpty()) {
+            applyLibrary(emptyList(), keepPlayback = false)
+            return
+        }
+        say("Memindai ${saved.size} folder…")
         Thread {
-            try {
-                val l = scan(t)
-                runOnUiThread {
-                    setTracks(l)
-                    tvMsg.text = "${l.size} lagu siap diputar"
-                }
-            } catch (e: Exception) { say("Gagal baca folder: " + e.message) }
+            val merged = ArrayList<Track>()
+            val seenUris = HashSet<String>()
+            for (uriStr in saved) {
+                try {
+                    for (t in scanTree(Uri.parse(uriStr))) {
+                        if (seenUris.add(t.uri.toString())) merged.add(t)
+                    }
+                } catch (_: Exception) {}
+            }
+            merged.sortWith(compareBy({ it.folder.lowercase() }, { it.name.lowercase() }))
+            runOnUiThread {
+                applyLibrary(merged, keepPlayback)
+                tvMsg.text = "${merged.size} lagu dari ${saved.size} folder"
+            }
         }.start()
     }
 
-    private fun applyFilter(q: String) {
-        val query = q.trim().lowercase()
-        filteredIdx.clear()
-        names.clear()
-        allTracks.forEachIndexed { i, t ->
-            if (query.isEmpty() || t.name.lowercase().contains(query)) {
-                filteredIdx.add(i)
-                val ext = t.name.substringAfterLast('.', "").uppercase()
-                val tag = if (ext.isNotEmpty()) "  [$ext]" else ""
-                val prefix = if (i == cur) "▶ " else "${i + 1}. "
-                names.add("$prefix${t.name.substringBeforeLast('.')}$tag")
+    private fun applyLibrary(l: List<Track>, keepPlayback: Boolean) {
+        val activeUri = if (cur in tracks.indices) tracks[cur].uri.toString() else sp.getString("last_uri", null)
+        if (!keepPlayback) stopPlay()
+
+        tracks.clear()
+        tracks.addAll(l)
+
+        val restoredIdx = if (activeUri != null) tracks.indexOfFirst { it.uri.toString() == activeUri } else -1
+        cur = if (restoredIdx >= 0) restoredIdx else if (tracks.isNotEmpty()) 0 else -1
+
+        if (!keepPlayback) {
+            srcSpec = "Siap memutar"
+            dacOutSpec = "Output DAC: Menunggu playback"
+            if (cur in tracks.indices) {
+                tvTrackIdx.text = "TRACK ${cur + 1} / ${tracks.size}"
+                tvTitle.text = tracks[cur].name.substringBeforeLast('.')
+            } else {
+                tvTrackIdx.text = "PLAYLIST KOSONG"
+                tvTitle.text = "Tambah Folder Musik"
             }
         }
-        adapter.notifyDataSetChanged()
-        tvListHdr.text = if (query.isEmpty()) "DAFTAR PUTAR (${allTracks.size})"
-        else "HASIL (${filteredIdx.size}/${allTracks.size})"
+        rebuildRows()
     }
 
-    private fun setTracks(l: List<Track>) {
-        stopPlay()
-        allTracks.clear()
-        allTracks.addAll(l)
-        cur = -1
-        srcInfo = "Menunggu file audio"
-        dacInfo = "Menunggu USB DAC"
-        etSearch.setText("")
-        applyFilter("")
-        tvTrackIdx.text = if (l.isEmpty()) "PLAYLIST KOSONG" else "SIAP • ${l.size} LAGU"
-        tvTitle.text = if (l.isEmpty()) "Tidak ada lagu" else allTracks[0].name.substringBeforeLast('.')
-        tvSubMeta.text = if (l.isEmpty()) "Pilih folder musik Anda" else "Ketuk lagu di daftar untuk memutar"
+    private fun rebuildRows() {
+        val q = etSearch.text?.toString()?.trim()?.lowercase().orEmpty()
+        rows.clear()
+        labels.clear()
+
+        // Kelompokkan indeks lagu berdasarkan nama folder
+        val grouped = LinkedHashMap<String, ArrayList<Int>>()
+        tracks.forEachIndexed { idx, t ->
+            if (q.isEmpty() || t.name.lowercase().contains(q) || t.folder.lowercase().contains(q)) {
+                grouped.getOrPut(t.folder) { ArrayList() }.add(idx)
+            }
+        }
+
+        var visibleTracks = 0
+        for ((folder, idxs) in grouped) {
+            val isCollapsed = q.isEmpty() && collapsedFolders.contains(folder)
+            val arrow = if (isCollapsed) "▸" else "▾"
+            rows.add(ListRow.Header(folder, idxs.size, isCollapsed))
+            labels.add("$arrow 📁 $folder (${idxs.size})")
+            if (!isCollapsed) {
+                for ((localNo, idx) in idxs.withIndex()) {
+                    val t = tracks[idx]
+                    val ext = t.name.substringAfterLast('.', "").uppercase()
+                    val tag = if (ext.isNotEmpty()) "  [$ext]" else ""
+                    val mark = if (idx == cur) "▶ " else "${localNo + 1}. "
+                    rows.add(ListRow.Item(idx))
+                    labels.add("$mark${t.name.substringBeforeLast('.')}$tag")
+                    visibleTracks++
+                }
+            }
+        }
+
+        adapter.notifyDataSetChanged()
+        tvListHdr.text = if (q.isEmpty()) {
+            "DAFTAR PUTAR (${tracks.size} LAGU • ${grouped.size} FOLDER)"
+        } else {
+            "HASIL ($visibleTracks/${tracks.size})"
+        }
     }
 
     private fun setCur(i: Int) {
         cur = i
         seekUs = -1
         posUs = 0
-        sp.edit().putString("last_name", allTracks[i].name).apply()
+        sp.edit().putString("last_uri", tracks[i].uri.toString()).apply()
         runOnUiThread {
-            val t = allTracks[i]
-            val ext = t.name.substringAfterLast('.', "").uppercase()
-            val sz = if (t.size > 0) " · ${fmtSize(t.size)}" else ""
-            tvTrackIdx.text = "TRACK ${i + 1} / ${allTracks.size}"
-            tvTitle.text = t.name.substringBeforeLast('.')
-            tvSubMeta.text = "Format: $ext$sz"
+            tvTrackIdx.text = "TRACK ${i + 1} / ${tracks.size} • ${tracks[i].folder}"
+            tvTitle.text = tracks[i].name.substringBeforeLast('.')
             sbPos.progress = 0
             tvElapsed.text = "0:00"
-            applyFilter(etSearch.text?.toString() ?: "")
-            val listPos = filteredIdx.indexOf(i)
-            if (listPos >= 0) list.smoothScrollToPosition(listPos)
+            collapsedFolders.remove(tracks[i].folder)
+            rebuildRows()
+            val rowPos = rows.indexOfFirst { it is ListRow.Item && it.trackIdx == i }
+            if (rowPos >= 0) list.smoothScrollToPosition(rowPos)
         }
     }
 
     // ---------- kontrol ----------
     private fun togglePlay() {
-        if (playing) {
-            paused = !paused
-            say(if (paused) "Dijeda" else "Memutar langsung ke USB DAC")
-        } else if (allTracks.isNotEmpty()) {
-            startSession(if (cur >= 0) cur else 0)
-        }
+        if (playing) paused = !paused
+        else if (tracks.isNotEmpty()) startSession(if (cur in tracks.indices) cur else 0)
     }
 
     private fun playIndex(i: Int) {
-        if (i !in allTracks.indices) return
+        if (i !in tracks.indices) return
         if (playing) { jump = i; paused = false } else startSession(i)
     }
 
     private fun nextIndex(current: Int): Int {
-        if (allTracks.isEmpty()) return -1
+        if (tracks.isEmpty()) return -1
         if (repeatMode == 2) return current
-        if (shuffle && allTracks.size > 1) {
+        if (shuffle && tracks.size > 1) {
             var r: Int
-            do { r = Random.nextInt(allTracks.size) } while (r == current)
+            do { r = Random.nextInt(tracks.size) } while (r == current)
             return r
         }
-        val next = current + 1
+        val nxt = current + 1
         return when {
-            next in allTracks.indices -> next
+            nxt in tracks.indices -> nxt
             repeatMode == 1 -> 0
             else -> -1
         }
     }
 
     private fun nextTrack() {
-        val nxt = if (repeatMode == 2) (cur + 1) % allTracks.size else nextIndex(cur)
-        if (nxt in allTracks.indices) playIndex(nxt)
+        val nxt = if (repeatMode == 2 && tracks.isNotEmpty()) (cur + 1) % tracks.size else nextIndex(cur)
+        if (nxt in tracks.indices) playIndex(nxt)
     }
 
     private fun prevTrack() {
@@ -830,14 +810,15 @@ class MainActivity : Activity() {
             seekUs = 0L
             return
         }
-        val prv = if (cur - 1 >= 0) cur - 1 else if (repeatMode == 1) allTracks.lastIndex else 0
-        if (prv in allTracks.indices) playIndex(prv)
+        val prv = if (cur - 1 >= 0) cur - 1 else if (repeatMode == 1) tracks.lastIndex else 0
+        if (prv in tracks.indices) playIndex(prv)
     }
 
     private fun stopPlay() {
         playing = false
         paused = false
-        hwVolActive = false
+        dacActive = false
+        hwVol = false
         Native.abort()
         worker?.join(3000)
         worker = null
@@ -849,7 +830,7 @@ class MainActivity : Activity() {
 
     private fun startSession(i: Int) {
         val d = findDac()
-        if (d == null) { say("USB DAC tidak terdeteksi"); return }
+        if (d == null) { say("DAC tidak terdeteksi"); return }
         if (!um.hasPermission(d)) {
             pendingIdx = i
             var fl = PendingIntent.FLAG_UPDATE_CURRENT
@@ -862,18 +843,11 @@ class MainActivity : Activity() {
         paused = false
         jump = -1
         seekUs = -1
-        updateNotification("UAC Player", "Menyiapkan USB DAC…")
-        worker = Thread { session(d, i) }.also { it.start() }
-    }
-
-    private fun updateNotification(title: String, spec: String) {
         try {
-            val si = Intent(this, KeepAlive::class.java).apply {
-                putExtra("title", title)
-                putExtra("spec", spec)
-            }
+            val si = Intent(this, KeepAlive::class.java)
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(si) else startService(si)
         } catch (_: Exception) {}
+        worker = Thread { session(d, i) }.also { it.start() }
     }
 
     // ---------- sesi playback ----------
@@ -883,32 +857,26 @@ class MainActivity : Activity() {
         try {
             wl = (getSystemService(POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "uac:play").apply { acquire(6 * 60 * 60 * 1000L) }
-            conn = um.openDevice(d) ?: throw Exception("Gagal membuka koneksi USB DAC")
+            conn = um.openDevice(d) ?: throw Exception("openDevice gagal")
             for (i in 0 until d.interfaceCount) {
                 val itf = d.getInterface(i)
                 if (itf.interfaceClass == UsbConstants.USB_CLASS_AUDIO) conn.claimInterface(itf, true)
             }
             val o = Native.open(conn.fileDescriptor)
             if (!o.startsWith("OK")) throw Exception(o)
-            hwVolActive = Native.hasHwVolume()
 
             var i = first
             var lastRate = 0
-            while (playing && i in allTracks.indices) {
+            while (playing && i in tracks.indices) {
                 setCur(i)
                 try {
-                    lastRate = decode(allTracks[i], lastRate)
+                    lastRate = decode(tracks[i], lastRate)
                 } catch (e: Exception) {
-                    say(allTracks[i].name + ": " + (e.message ?: e.toString()))
+                    say(tracks[i].name + ": " + (e.message ?: e.toString()))
                     Thread.sleep(800)
                 }
                 if (!playing) break
-                if (jump >= 0) {
-                    i = jump
-                    jump = -1
-                } else {
-                    i = nextIndex(i)
-                }
+                if (jump >= 0) { i = jump; jump = -1 } else i = nextIndex(i)
             }
             if (playing) Native.drain()
             say("Selesai memutar")
@@ -921,8 +889,9 @@ class MainActivity : Activity() {
             try { wl?.release() } catch (_: Exception) {}
             playing = false
             paused = false
-            hwVolActive = false
-            dacInfo = "Idle (USB siap)"
+            dacActive = false
+            hwVol = false
+            dacOutSpec = "Output DAC: Idle"
             try { stopService(Intent(this, KeepAlive::class.java)) } catch (_: Exception) {}
         }
     }
@@ -933,43 +902,13 @@ class MainActivity : Activity() {
             mime.contains("flac") -> "FLAC"
             mime.contains("alac") -> "ALAC"
             mime.contains("mpeg") -> "MP3"
-            mime.contains("mp4a") -> "AAC"
+            mime.contains("mp4a") -> "AAC/M4A"
             mime.contains("opus") -> "OPUS"
             mime.contains("vorbis") -> "OGG"
             mime.contains("raw") -> if (ext.isNotEmpty()) ext else "WAV"
             ext.isNotEmpty() -> ext
             else -> "AUDIO"
         }
-    }
-
-    private fun configureHiResDecoder(mime: String, baseFormat: MediaFormat): MediaCodec {
-        val candidates = if (Build.VERSION.SDK_INT >= 31) {
-            listOf(AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
-        } else {
-            listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
-        }
-        val ordered = ArrayList<Int>()
-        if (baseFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-            ordered.add(baseFormat.getInteger(MediaFormat.KEY_PCM_ENCODING))
-        }
-        for (c in candidates) if (!ordered.contains(c)) ordered.add(c)
-
-        for (enc in ordered) {
-            val codec = MediaCodec.createDecoderByType(mime)
-            try {
-                val fmtCopy = MediaFormat(baseFormat)
-                fmtCopy.setInteger(MediaFormat.KEY_PCM_ENCODING, enc)
-                codec.configure(fmtCopy, null, null, 0)
-                codec.start()
-                return codec
-            } catch (_: Exception) {
-                try { codec.release() } catch (_: Exception) {}
-            }
-        }
-        val fallback = MediaCodec.createDecoderByType(mime)
-        fallback.configure(baseFormat, null, null, 0)
-        fallback.start()
-        return fallback
     }
 
     private fun decode(track: Track, lastRate: Int): Int {
@@ -992,10 +931,27 @@ class MainActivity : Activity() {
                 track.size > 0 && durUs > 0 -> ((track.size * 8.0 * 1_000_000.0) / durUs / 1000.0).toInt()
                 else -> 0
             }
-            val metaBitsPerSample = if (f.containsKey("bits-per-sample")) f.getInteger("bits-per-sample") else 0
+            val metaBits = if (f.containsKey("bits-per-sample")) f.getInteger("bits-per-sample") else 0
             val cName = codecLabel(mime, track.name)
 
-            val codec = configureHiResDecoder(mime, f)
+            val encList = buildList {
+                if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) add(f.getInteger(MediaFormat.KEY_PCM_ENCODING))
+                if (Build.VERSION.SDK_INT >= 31) add(AudioFormat.ENCODING_PCM_32BIT)
+                add(AudioFormat.ENCODING_PCM_FLOAT)
+                add(AudioFormat.ENCODING_PCM_16BIT)
+            }.distinct()
+            var codec: MediaCodec? = null
+            for (enc in encList) {
+                val cand = MediaCodec.createDecoderByType(mime)
+                try {
+                    val copy = MediaFormat(f).apply { setInteger(MediaFormat.KEY_PCM_ENCODING, enc) }
+                    cand.configure(copy, null, null, 0)
+                    cand.start()
+                    codec = cand
+                    break
+                } catch (_: Exception) { try { cand.release() } catch (_: Exception) {} }
+            }
+            if (codec == null) codec = MediaCodec.createDecoderByType(mime).apply { configure(f, null, null, 0); start() }
             c = codec
             val bi = MediaCodec.BufferInfo()
             var inDone = false
@@ -1034,52 +990,43 @@ class MainActivity : Activity() {
                         val of = codec.outputFormat
                         val rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         val ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        pcmEnc = if (of.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            of.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        } else AudioFormat.ENCODING_PCM_16BIT
-
-                        val decodedBits = when {
-                            metaBitsPerSample > 0 -> metaBitsPerSample
-                            pcmEnc == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
-                            pcmEnc == AudioFormat.ENCODING_PCM_32BIT || pcmEnc == AudioFormat.ENCODING_PCM_FLOAT -> 24
+                        pcmEnc = if (of.containsKey(MediaFormat.KEY_PCM_ENCODING)) of.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+                        val srcBits = when {
+                            metaBits > 0 -> metaBits
+                            pcmEnc == AudioFormat.ENCODING_PCM_24BIT_PACKED || pcmEnc == AudioFormat.ENCODING_PCM_32BIT || pcmEnc == AudioFormat.ENCODING_PCM_FLOAT -> 24
                             else -> 16
                         }
-
                         if (lastRate != 0 && rate != lastRate) Native.drain()
-                        val r = Native.start(rate, ch, decodedBits)
+                        val r = Native.start(rate, ch, srcBits)
                         if (!r.startsWith("OK")) throw Exception(r)
 
-                        // Parse "OK|rate|outBits|slotBits|kbps|bp|hwVol"
                         val parts = r.split("|")
                         val outBits = parts.getOrNull(2)?.toIntOrNull() ?: 16
                         val slotBits = parts.getOrNull(3)?.toIntOrNull() ?: outBits
                         val outKbps = parts.getOrNull(4)?.toLongOrNull() ?: ((rate.toLong() * 2 * outBits) / 1000L)
                         nativeBp = parts.getOrNull(5) == "1"
-                        hwVolActive = parts.getOrNull(6) == "1"
+                        hwVol = parts.getOrNull(6) == "1"
 
                         val rateStr = fmtRate(rate)
                         val srcKbpsStr = if (srcKbps > 0) " · $srcKbps kbps" else ""
-                        srcInfo = "$cName · $decodedBits-bit · $rateStr · ${ch}ch$srcKbpsStr"
+                        srcSpec = "Sumber: $cName · ${srcBits}-bit · $rateStr · ${ch}ch$srcKbpsStr"
 
                         val slotNote = if (slotBits != outBits) " ($slotBits-bit slot)" else ""
-                        val volNote = if (hwVolActive) " · HW Vol" else ""
-                        dacInfo = "$outBits-bit$slotNote · $rateStr · $outKbps kbps$volNote"
+                        val volNote = if (hwVol) " · HW Vol" else ""
+                        dacOutSpec = "DAC Out: $outBits-bit$slotNote · $rateStr · $outKbps kbps$volNote"
+                        dacActive = true
 
-                        updateNotification(track.name.substringBeforeLast('.'), "$outBits-bit / $rateStr → USB DAC")
                         rateOut = rate
                         started = true
-                        say(if (hwVolActive) "USB DAC aktif (Hardware Volume)" else "USB DAC aktif (Software Volume)")
+                        say(if (hwVol) "Direct USB DAC (HW Volume)" else "Direct USB DAC (DSP Volume)")
                     }
                     val bb = codec.getOutputBuffer(oi)!!
                     if (bi.size > 0) {
-                        if (bb.isDirect) {
-                            Native.writeDirect(bb, bi.offset, bi.size, pcmEnc)
-                        } else {
-                            bb.position(bi.offset)
-                            bb.limit(bi.offset + bi.size)
-                            val arr = ByteArray(bi.size)
-                            bb.get(arr)
-                            Native.writeBytes(arr, arr.size, pcmEnc)
+                        if (bb.isDirect) Native.writeDirect(bb, bi.offset, bi.size, pcmEnc)
+                        else {
+                            bb.position(bi.offset); bb.limit(bi.offset + bi.size)
+                            val a = ByteArray(bi.size); bb.get(a)
+                            Native.writeBytes(a, a.size, pcmEnc)
                         }
                     }
                     posUs = bi.presentationTimeUs
