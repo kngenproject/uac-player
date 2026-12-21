@@ -1,5 +1,7 @@
 package com.kngen.uac
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -8,7 +10,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -28,15 +35,16 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -45,6 +53,11 @@ import android.widget.ListView
 import android.widget.SeekBar
 import android.widget.TextView
 import java.nio.ByteBuffer
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 import kotlin.random.Random
 
 object Native {
@@ -53,6 +66,7 @@ object Native {
     external fun start(rate: Int, ch: Int, srcBits: Int): String
     external fun writeDirect(buf: ByteBuffer, off: Int, len: Int, enc: Int)
     external fun writeBytes(arr: ByteArray, len: Int, enc: Int)
+    external fun peaks(): Int
     external fun setVolumePercent(pct: Int)
     external fun flush()
     external fun drain()
@@ -68,19 +82,203 @@ sealed class ListRow {
     class Item(val trackIdx: Int) : ListRow()
 }
 
+// Custom 60fps Sony Walkman Dual Analog VU Meter + 28-Band Spectrum Visualizer
+class WalkmanMeterView(ctx: Context) : View(ctx) {
+    var active = false
+    var meterMode = 0 // 0 = Analog VU, 1 = 28-Band Spectrum
+
+    private var needleL = 0f
+    private var needleR = 0f
+    private val bars = FloatArray(28)
+    private val caps = FloatArray(28)
+    private var phase = 0f
+
+    private val pBg = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pFrame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = 0xFF3A3224.toInt()
+    }
+    private val pTick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 2f
+        textSize = 19f
+        typeface = Typeface.MONOSPACE
+        textAlign = Paint.Align.CENTER
+    }
+    private val pNeedle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 3.5f
+        strokeCap = Paint.Cap.ROUND
+        color = 0xFFFF5252.toInt()
+    }
+    private val pGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 8f
+        strokeCap = Paint.Cap.ROUND
+        color = 0x44FF5252
+    }
+    private val pHub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFE5A93C.toInt()
+    }
+    private val pLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFE5A93C.toInt()
+        textSize = 22f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private val pBar = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    override fun onDraw(c: Canvas) {
+        super.onDraw(c)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        // Ambil puncak audio real-time dari JNI (0..32767)
+        val packed = if (active) Native.peaks() else 0
+        val rawL = (packed and 0xFFFF) / 32767f
+        val rawR = ((packed ushr 16) and 0xFFFF) / 32767f
+
+        // Konversi linear ke skala logaritmik dB (-36dB..0dB -> 0..1)
+        fun toDbNorm(v: Float): Float {
+            if (v <= 0.0005f) return 0f
+            val db = 20f * (ln(v.toDouble()) / ln(10.0)).toFloat()
+            return ((db + 36f) / 36f).coerceIn(0f, 1f)
+        }
+
+        val targetL = if (active) toDbNorm(rawL) else 0f
+        val targetR = if (active) toDbNorm(rawR) else 0f
+
+        // Balistik jarum analog (serangan cepat, peluruhan halus)
+        needleL += (targetL - needleL) * (if (targetL > needleL) 0.42f else 0.14f)
+        needleR += (targetR - needleR) * (if (targetR > needleR) 0.42f else 0.14f)
+
+        if (meterMode == 0) {
+            drawAnalogVu(c, w, h)
+        } else {
+            drawSpectrum(c, w, h, targetL, targetR)
+        }
+
+        if (active || needleL > 0.005f || needleR > 0.005f || bars.any { it > 0.005f }) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun drawAnalogVu(c: Canvas, w: Float, h: Float) {
+        val gap = 14f
+        val dialW = (w - gap) / 2f
+        val labels = arrayOf("-20", "-10", "-5", "0", "+3")
+        val angles = floatArrayOf(-44f, -22f, 0f, 22f, 42f)
+
+        for (ch in 0..1) {
+            val left = ch * (dialW + gap)
+            rect.set(left + 1f, 1f, left + dialW - 1f, h - 1f)
+
+            pBg.shader = LinearGradient(
+                left, 0f, left, h,
+                intArrayOf(0xFF1E1912.toInt(), 0xFF120F0B.toInt()),
+                null, Shader.TileMode.CLAMP
+            )
+            c.drawRoundRect(rect, 18f, 18f, pBg)
+            c.drawRoundRect(rect, 18f, 18f, pFrame)
+
+            val cx = left + dialW * 0.5f
+            val cy = h * 1.18f
+            val r = min(dialW * 0.72f, h * 0.96f)
+
+            // Skala dB
+            for (i in labels.indices) {
+                val rad = Math.toRadians((angles[i] - 90f).toDouble())
+                val isRed = i >= 3
+                pTick.color = if (isRed) 0xFFF87171.toInt() else 0xFFD4A359.toInt()
+                val x1 = cx + cos(rad).toFloat() * (r * 0.74f)
+                val y1 = cy + sin(rad).toFloat() * (r * 0.74f)
+                val x2 = cx + cos(rad).toFloat() * (r * 0.86f)
+                val y2 = cy + sin(rad).toFloat() * (r * 0.86f)
+                c.drawLine(x1, y1, x2, y2, pTick)
+
+                val tx = cx + cos(rad).toFloat() * (r * 0.58f)
+                val ty = cy + sin(rad).toFloat() * (r * 0.58f) + 6f
+                c.drawText(labels[i], tx, ty, pTick)
+            }
+
+            // Label kanal & VU
+            pLabel.textAlign = Paint.Align.LEFT
+            c.drawText(if (ch == 0) "CH-L" else "CH-R", left + 16f, 28f, pLabel)
+            pLabel.textAlign = Paint.Align.RIGHT
+            c.drawText("VU", left + dialW - 16f, 28f, pLabel)
+
+            // Jarum analog
+            val level = if (ch == 0) needleL else needleR
+            val deg = -44f + level * 86f
+            val rad = Math.toRadians((deg - 90f).toDouble())
+            val nx = cx + cos(rad).toFloat() * (r * 0.88f)
+            val ny = cy + sin(rad).toFloat() * (r * 0.88f)
+            c.drawLine(cx, cy, nx, ny, pGlow)
+            c.drawLine(cx, cy, nx, ny, pNeedle)
+            c.drawCircle(cx, cy - h * 0.19f, 7f, pHub)
+        }
+    }
+
+    private fun drawSpectrum(c: Canvas, w: Float, h: Float, lvlL: Float, lvlR: Float) {
+        rect.set(1f, 1f, w - 1f, h - 1f)
+        pBg.shader = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(0xFF14171F.toInt(), 0xFF0A0C10.toInt()),
+            null, Shader.TileMode.CLAMP
+        )
+        c.drawRoundRect(rect, 18f, 18f, pBg)
+        c.drawRoundRect(rect, 18f, 18f, pFrame)
+
+        phase += 0.16f
+        val n = bars.size
+        val pad = 16f
+        val gap = 5f
+        val bw = (w - pad * 2f - gap * (n - 1)) / n
+        val maxH = h - 34f
+
+        pBar.shader = LinearGradient(
+            0f, h, 0f, 14f,
+            intArrayOf(0xFFB4781E.toInt(), 0xFFE5A93C.toInt(), 0xFFFFE082.toInt()),
+            null, Shader.TileMode.CLAMP
+        )
+
+        for (i in 0 until n) {
+            val isLeft = i < n / 2
+            val base = if (isLeft) lvlL else lvlR
+            val dist = if (isLeft) (n / 2 - 1 - i).toFloat() / (n / 2f) else (i - n / 2).toFloat() / (n / 2f)
+            val wave = if (active) (0.68f + 0.32f * sin(phase + i * 0.65f) * cos(phase * 0.5f - dist * 2.1f)) else 0f
+            val target = (base * wave * (1.05f - dist * 0.35f)).coerceIn(0f, 1f)
+
+            bars[i] += (target - bars[i]) * (if (target > bars[i]) 0.5f else 0.16f)
+            if (bars[i] >= caps[i]) caps[i] = bars[i] else caps[i] = max(0f, caps[i] - 0.012f)
+
+            val x = pad + i * (bw + gap)
+            val bh = max(4f, bars[i] * maxH)
+            c.drawRoundRect(x, h - 12f - bh, x + bw, h - 12f, 4f, 4f, pBar)
+
+            if (caps[i] > 0.02f) {
+                val cy = h - 12f - caps[i] * maxH - 4f
+                c.drawRect(x, cy, x + bw, cy + 2.5f, pHub)
+            }
+        }
+        pLabel.textAlign = Paint.Align.RIGHT
+        c.drawText("SPECTRUM", w - 16f, 24f, pLabel)
+    }
+}
+
 class MainActivity : Activity() {
     private val ACT = "com.kngen.uac.USB"
-    private val BG = 0xFF0E0F12.toInt()
-    private val CARD = 0xFF17191E.toInt()
-    private val CARD_HI = 0xFF21242C.toInt()
-    private val BORDER = 0xFF2A2D37.toInt()
-    private val ACC = 0xFFF5A623.toInt()
-    private val ACC_DIM = 0x33F5A623
+    // Sony Walkman NW-WM1AM2 / WM1ZM2 OLED Reference Palette
+    private val BG = 0xFF060709.toInt()
+    private val CARD = 0xFF101217.toInt()
+    private val CARD_HI = 0xFF181B23.toInt()
+    private val BORDER = 0xFF262A35.toInt()
+    private val GOLD = 0xFFE5A93C.toInt()
+    private val GOLD_DIM = 0x2AE5A93C
     private val GREEN = 0xFF34D399.toInt()
     private val RED = 0xFFF87171.toInt()
-    private val TXT_PRI = 0xFFF3F4F6.toInt()
-    private val TXT_SEC = 0xFF9CA3AF.toInt()
-    private val TXT_MUTED = 0xFF6B7280.toInt()
+    private val TXT_PRI = 0xFFF5F6F8.toInt()
+    private val TXT_SEC = 0xFF9AA1B2.toInt()
+    private val TXT_MUTED = 0xFF5E6577.toInt()
     private val EXT = Regex("\\.(mp3|flac|wav|ogg|opus|m4a|aac|wma|aiff?|alac)$", RegexOption.IGNORE_CASE)
 
     private lateinit var um: UsbManager
@@ -99,6 +297,7 @@ class MainActivity : Activity() {
     private lateinit var tvVol: TextView
     private lateinit var tvListHdr: TextView
     private lateinit var etSearch: EditText
+    private lateinit var meterView: WalkmanMeterView
     private lateinit var sbPos: SeekBar
     private lateinit var sbVol: SeekBar
     private lateinit var btnPlay: Button
@@ -106,6 +305,7 @@ class MainActivity : Activity() {
     private lateinit var btnRepeat: Button
     private lateinit var list: ListView
     private lateinit var adapter: ArrayAdapter<String>
+    private var pulseAnim: ObjectAnimator? = null
 
     private val tracks = ArrayList<Track>()
     private val rows = ArrayList<ListRow>()
@@ -119,8 +319,8 @@ class MainActivity : Activity() {
     @Volatile private var seekUs = -1L
     @Volatile private var posUs = 0L
     @Volatile private var durUs = 0L
-    @Volatile private var srcSpec = "Siap memutar"
-    @Volatile private var dacOutSpec = "Output DAC: Menunggu playback"
+    @Volatile private var srcSpec = "DIRECT SOURCE • Menunggu file"
+    @Volatile private var dacOutSpec = "USB DAC OUT • Menunggu playback"
     @Volatile private var dacActive = false
     @Volatile private var nativeBp = true
     @Volatile private var hwVol = false
@@ -164,20 +364,34 @@ class MainActivity : Activity() {
             tvSrcSpec.text = srcSpec
             tvDacSpec.text = dacOutSpec
 
+            val activeStream = playing && !paused
+            if (meterView.active != activeStream) {
+                meterView.active = activeStream
+                if (activeStream) meterView.postInvalidateOnAnimation()
+            }
+
             val isHw = dacActive && hwVol
             tvVolMode.text = if (isHw) "HW" else "DSP"
             tvVolMode.setTextColor(if (isHw) GREEN else TXT_SEC)
 
             val bp = ((sbVol.progress == 100) || isHw) && nativeBp
             tvBpBadge.text = when {
-                bp && isHw && sbVol.progress < 100 -> "BIT-PERFECT (HW)"
-                bp -> "BIT-PERFECT"
+                bp && isHw && sbVol.progress < 100 -> "DIRECT • HW VOL"
+                bp -> "DIRECT • BIT-PERFECT"
                 else -> "DSP VOL ${sbVol.progress}%"
             }
-            tvBpBadge.setTextColor(if (bp) ACC else TXT_SEC)
-            tvBpBadge.background = pill(if (bp) ACC_DIM else CARD_HI, 8, if (bp) ACC else BORDER)
-            btnPlay.text = if (playing && !paused) "❚❚" else "▶"
-            ui.postDelayed(this, 300)
+            tvBpBadge.setTextColor(if (bp) GOLD else TXT_SEC)
+            tvBpBadge.background = pill(if (bp) GOLD_DIM else CARD_HI, 8, if (bp) GOLD else BORDER)
+
+            if (activeStream && bp) {
+                if (pulseAnim?.isRunning != true) pulseAnim?.start()
+            } else {
+                pulseAnim?.cancel()
+                tvBpBadge.alpha = 1f
+            }
+
+            btnPlay.text = if (activeStream) "❚❚" else "▶"
+            ui.postDelayed(this, 250)
         }
     }
 
@@ -195,36 +409,50 @@ class MainActivity : Activity() {
         if (bold) setTypeface(null, Typeface.BOLD)
     }
 
+    private fun View.springTouch() {
+        setOnTouchListener { v, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.91f).scaleY(0.91f).setDuration(75).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(180).setInterpolator(OvershootInterpolator(2.2f)).start()
+            }
+            false
+        }
+    }
+
     private fun btn(l: String, hl: Boolean = false, f: () -> Unit) = Button(this).apply {
         text = l
         isAllCaps = false
         textSize = if (hl) 16f else 13f
         if (hl) setTypeface(null, Typeface.BOLD)
         setTextColor(if (hl) Color.BLACK else TXT_PRI)
-        background = pill(if (hl) ACC else CARD_HI, 10, if (hl) 0 else BORDER)
+        background = pill(if (hl) GOLD else CARD_HI, 10, if (hl) 0 else BORDER)
         setPadding(dp(6), dp(9), dp(6), dp(9))
         minHeight = 0
         minimumHeight = 0
         minWidth = 0
         minimumWidth = 0
+        springTouch()
         setOnClickListener { f() }
     }
 
     private fun tint(s: SeekBar) {
-        s.progressTintList = ColorStateList.valueOf(ACC)
-        s.thumbTintList = ColorStateList.valueOf(ACC)
+        s.progressTintList = ColorStateList.valueOf(GOLD)
+        s.thumbTintList = ColorStateList.valueOf(GOLD)
         s.progressBackgroundTintList = ColorStateList.valueOf(BORDER)
     }
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
+
         um = getSystemService(USB_SERVICE) as UsbManager
         sp = getSharedPreferences("uac", MODE_PRIVATE)
         shuffle = sp.getBoolean("shuffle", false)
         repeatMode = sp.getInt("repeat", 0)
 
-        // Migrasi penyimpanan single-folder lama ke multi-folder
         sp.getString("tree", null)?.let { oldTree ->
             val set = HashSet(sp.getStringSet("trees", emptySet()) ?: emptySet())
             if (set.add(oldTree)) sp.edit().putStringSet("trees", set).remove("tree").apply()
@@ -243,78 +471,107 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(dp(12), dp(28), dp(12), dp(8))
+            setPadding(dp(12), dp(14), dp(12), dp(8))
         }
 
-        // 1. Header Status DAC + Quick Bit-Perfect Button
+        // 1. Walkman Signature Header Bar
         val dacBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = pill(CARD, 12, BORDER)
-            setPadding(dp(12), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
         }
-        tvDacDot = txt(12f, RED, true).apply { text = "● " }
+        val wmLogo = txt(11f, Color.BLACK, true).apply {
+            text = "W."
+            background = pill(GOLD, 6)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        tvDacDot = txt(11f, RED, true).apply { text = "  ● " }
         tvDac = txt(12f, TXT_PRI, true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         val btn100 = TextView(this).apply {
-            text = "100% BP"
-            textSize = 11f
+            text = "DIRECT 100%"
+            textSize = 10f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(ACC)
-            background = pill(ACC_DIM, 8, ACC)
+            setTextColor(GOLD)
+            background = pill(GOLD_DIM, 8, GOLD)
             setPadding(dp(8), dp(4), dp(8), dp(4))
+            springTouch()
             setOnClickListener {
                 sbVol.progress = 100
                 applyVol(100)
-                say("Volume 100% (Bit-Perfect)")
+                say("Direct Source 100% aktif")
             }
         }
+        dacBar.addView(wmLogo)
         dacBar.addView(tvDacDot)
         dacBar.addView(tvDac, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         dacBar.addView(btn100)
 
-        // 2. Now Playing & Audio Signal Path Card
+        // 2. Walkman Reference Deck Card (Title + Analog VU/Spectrum + Signal Telemetry)
         val playerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 16, BORDER)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
         }
 
         val topMeta = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        tvTrackIdx = txt(11f, TXT_SEC, true).apply { text = "PLAYLIST KOSONG" }
-        tvBpBadge = txt(10f, ACC, true).apply {
-            text = "BIT-PERFECT"
-            background = pill(ACC_DIM, 8, ACC)
+        tvTrackIdx = txt(10f, GOLD, true).apply { text = "WALKMAN USB TRANSPORT" }
+        tvBpBadge = txt(10f, GOLD, true).apply {
+            text = "DIRECT • BIT-PERFECT"
+            background = pill(GOLD_DIM, 8, GOLD)
             setPadding(dp(7), dp(2), dp(7), dp(2))
+        }
+        pulseAnim = ObjectAnimator.ofFloat(tvBpBadge, "alpha", 1f, 0.55f).apply {
+            duration = 950
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
         }
         topMeta.addView(tvTrackIdx, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         topMeta.addView(tvBpBadge)
 
         tvTitle = txt(18f, TXT_PRI, true).apply {
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            isSelected = true
             text = "Tambah Folder Musik"
             setPadding(0, dp(4), 0, dp(6))
+        }
+
+        // 60fps Interactive Analog VU / Spectrum Visualizer
+        meterView = WalkmanMeterView(this).apply {
+            meterMode = sp.getInt("meter_mode", 0)
+            springTouch()
+            setOnClickListener {
+                meterMode = (meterMode + 1) % 2
+                sp.edit().putInt("meter_mode", meterMode).apply()
+                invalidate()
+                say(if (meterMode == 0) "Tampilan: Dual Analog VU Meter" else "Tampilan: 28-Band Spectrum")
+            }
         }
 
         val signalBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(BG, 10, BORDER)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
         }
         tvSrcSpec = txt(11f, TXT_SEC).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.MONOSPACE
             text = srcSpec
         }
-        tvDacSpec = txt(12f, GREEN, true).apply {
+        tvDacSpec = txt(11f, GOLD, true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.MONOSPACE
             text = dacOutSpec
             setPadding(0, dp(2), 0, 0)
         }
@@ -324,13 +581,13 @@ class MainActivity : Activity() {
         tvMsg = txt(11f, TXT_MUTED).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(5), 0, 0)
         }
 
         sbPos = SeekBar(this).apply {
             max = 1000
             tint(this)
-            setPadding(dp(4), dp(8), dp(4), dp(2))
+            setPadding(dp(4), dp(6), dp(4), dp(2))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
                     if (u && durUs > 0) tvElapsed.text = fmt(p * durUs / 1000)
@@ -344,8 +601,8 @@ class MainActivity : Activity() {
         }
 
         val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tvElapsed = txt(11f, TXT_SEC).apply { text = "0:00" }
-        tvTotal = txt(11f, TXT_SEC).apply { text = "0:00"; gravity = Gravity.END }
+        tvElapsed = txt(11f, TXT_SEC).apply { text = "0:00"; typeface = Typeface.MONOSPACE }
+        tvTotal = txt(11f, TXT_SEC).apply { text = "0:00"; gravity = Gravity.END; typeface = Typeface.MONOSPACE }
         timeRow.addView(tvElapsed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         timeRow.addView(tvTotal, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -366,7 +623,7 @@ class MainActivity : Activity() {
         btnPlay = btn("▶", true) { togglePlay() }
         val ctrl = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(7), 0, 0)
         }
         val bPrev = btn("⏮") { prevTrack() }
         val bRew = btn("-10") { seekRelative(-10_000_000L) }
@@ -389,6 +646,9 @@ class MainActivity : Activity() {
 
         playerCard.addView(topMeta)
         playerCard.addView(tvTitle)
+        playerCard.addView(meterView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(74)).apply {
+            bottomMargin = dp(7)
+        })
         playerCard.addView(signalBox)
         playerCard.addView(tvMsg)
         playerCard.addView(sbPos)
@@ -399,11 +659,11 @@ class MainActivity : Activity() {
         val toolCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 14, BORDER)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
 
-        tvVolMode = txt(11f, TXT_SEC, true).apply { text = "DSP" }
-        tvVol = txt(12f, TXT_PRI, true).apply { gravity = Gravity.END }
+        tvVolMode = txt(11f, TXT_SEC, true).apply { text = "DSP"; typeface = Typeface.MONOSPACE }
+        tvVol = txt(12f, TXT_PRI, true).apply { gravity = Gravity.END; typeface = Typeface.MONOSPACE }
         val bVolDec = btn("-") { sbVol.progress = (sbVol.progress - 2).coerceIn(0, 100) }
         val bVolInc = btn("+") { sbVol.progress = (sbVol.progress + 2).coerceIn(0, 100) }
         sbVol = SeekBar(this).apply {
@@ -420,9 +680,9 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(tvVolMode, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(bVolDec, LinearLayout.LayoutParams(dp(32), dp(30)))
+            addView(bVolDec, LinearLayout.LayoutParams(dp(32), dp(29)))
             addView(sbVol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(bVolInc, LinearLayout.LayoutParams(dp(32), dp(30)))
+            addView(bVolInc, LinearLayout.LayoutParams(dp(32), dp(29)))
             addView(tvVol, LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         applyVol(sbVol.progress)
@@ -457,18 +717,18 @@ class MainActivity : Activity() {
         toolCard.addView(volRow)
         toolCard.addView(pickRow)
 
-        // 4. Grouped Playlist Card + Search
+        // 4. Grouped Folder Playlist Card
         val listCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 14, BORDER)
-            setPadding(dp(10), dp(8), dp(10), dp(4))
+            setPadding(dp(10), dp(7), dp(10), dp(4))
         }
         val listHdrRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), 0, dp(4), dp(6))
+            setPadding(dp(4), 0, dp(4), dp(5))
         }
-        tvListHdr = txt(11f, TXT_SEC, true).apply { text = "DAFTAR PUTAR (0)" }
+        tvListHdr = txt(11f, TXT_SEC, true).apply { text = "LIBRARY (0)" }
         etSearch = EditText(this).apply {
             hint = "Cari lagu / folder…"
             setHintTextColor(TXT_MUTED)
@@ -476,7 +736,7 @@ class MainActivity : Activity() {
             textSize = 12f
             isSingleLine = true
             background = pill(BG, 8, BORDER)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
                 override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { rebuildRows() }
@@ -484,7 +744,7 @@ class MainActivity : Activity() {
             })
         }
         listHdrRow.addView(tvListHdr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        listHdrRow.addView(etSearch, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
+        listHdrRow.addView(etSearch, LinearLayout.LayoutParams(dp(148), ViewGroup.LayoutParams.WRAP_CONTENT))
 
         adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels) {
             override fun getView(p: Int, v: View?, par: ViewGroup): View {
@@ -493,16 +753,16 @@ class MainActivity : Activity() {
                 t.maxLines = 1
                 t.ellipsize = TextUtils.TruncateAt.END
                 if (row is ListRow.Header) {
-                    t.setTextColor(GREEN)
+                    t.setTextColor(GOLD)
                     t.setTypeface(null, Typeface.BOLD)
                     t.setBackgroundColor(BG)
                     t.textSize = 12f
                     t.setPadding(dp(8), dp(7), dp(8), dp(7))
                 } else if (row is ListRow.Item) {
                     val active = row.trackIdx == cur
-                    t.setTextColor(if (active) ACC else TXT_PRI)
+                    t.setTextColor(if (active) GOLD else TXT_PRI)
                     t.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-                    t.setBackgroundColor(if (active) ACC_DIM else Color.TRANSPARENT)
+                    t.setBackgroundColor(if (active) GOLD_DIM else Color.TRANSPARENT)
                     t.textSize = 13f
                     t.setPadding(dp(14), dp(9), dp(8), dp(9))
                 }
@@ -527,23 +787,19 @@ class MainActivity : Activity() {
         listCard.addView(listHdrRow)
         listCard.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val gap = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) } }
+        val gap = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(7) } }
         root.addView(dacBar)
         root.addView(playerCard, gap())
         root.addView(toolCard, gap())
-        root.addView(listCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+        root.addView(listCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(7) })
         setContentView(root)
 
         scanAllFolders(keepPlayback = false)
     }
 
-    @Deprecated("Back ke background agar audio & playlist tidak hilang")
+    @Deprecated("Back ke background agar audio & playlist tetap aktif")
     override fun onBackPressed() {
-        if (playing) {
-            moveTaskToBack(true)
-        } else {
-            super.onBackPressed()
-        }
+        if (playing) moveTaskToBack(true) else super.onBackPressed()
     }
 
     override fun onResume() {
@@ -559,6 +815,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        pulseAnim?.cancel()
         try { unregisterReceiver(rx) } catch (_: Exception) {}
         if (isFinishing) stopPlay()
     }
@@ -589,11 +846,11 @@ class MainActivity : Activity() {
 
     // ---------- helpers ----------
     private fun updateModeBtns() {
-        btnShuffle.setTextColor(if (shuffle) ACC else TXT_SEC)
-        btnShuffle.background = pill(if (shuffle) ACC_DIM else CARD_HI, 10, if (shuffle) ACC else BORDER)
+        btnShuffle.setTextColor(if (shuffle) GOLD else TXT_SEC)
+        btnShuffle.background = pill(if (shuffle) GOLD_DIM else CARD_HI, 10, if (shuffle) GOLD else BORDER)
         btnRepeat.text = if (repeatMode == 2) "🔂" else "🔁"
-        btnRepeat.setTextColor(if (repeatMode > 0) ACC else TXT_SEC)
-        btnRepeat.background = pill(if (repeatMode > 0) ACC_DIM else CARD_HI, 10, if (repeatMode > 0) ACC else BORDER)
+        btnRepeat.setTextColor(if (repeatMode > 0) GOLD else TXT_SEC)
+        btnRepeat.background = pill(if (repeatMode > 0) GOLD_DIM else CARD_HI, 10, if (repeatMode > 0) GOLD else BORDER)
     }
 
     private fun refreshDacStatus() {
@@ -703,13 +960,13 @@ class MainActivity : Activity() {
         cur = if (restoredIdx >= 0) restoredIdx else if (tracks.isNotEmpty()) 0 else -1
 
         if (!keepPlayback) {
-            srcSpec = "Siap memutar"
-            dacOutSpec = "Output DAC: Menunggu playback"
+            srcSpec = "DIRECT SOURCE • Menunggu file"
+            dacOutSpec = "USB DAC OUT • Menunggu playback"
             if (cur in tracks.indices) {
-                tvTrackIdx.text = "TRACK ${cur + 1} / ${tracks.size}"
+                tvTrackIdx.text = "TRACK ${cur + 1} / ${tracks.size} • ${tracks[cur].folder}"
                 tvTitle.text = tracks[cur].name.substringBeforeLast('.')
             } else {
-                tvTrackIdx.text = "PLAYLIST KOSONG"
+                tvTrackIdx.text = "WALKMAN USB TRANSPORT"
                 tvTitle.text = "Tambah Folder Musik"
             }
         }
@@ -721,7 +978,6 @@ class MainActivity : Activity() {
         rows.clear()
         labels.clear()
 
-        // Kelompokkan indeks lagu berdasarkan nama folder
         val grouped = LinkedHashMap<String, ArrayList<Int>>()
         tracks.forEachIndexed { idx, t ->
             if (q.isEmpty() || t.name.lowercase().contains(q) || t.folder.lowercase().contains(q)) {
@@ -740,7 +996,7 @@ class MainActivity : Activity() {
                     val t = tracks[idx]
                     val ext = t.name.substringAfterLast('.', "").uppercase()
                     val tag = if (ext.isNotEmpty()) "  [$ext]" else ""
-                    val mark = if (idx == cur) "▶ " else "${localNo + 1}. "
+                    val mark = if (idx == cur) "ılıl " else "${localNo + 1}. "
                     rows.add(ListRow.Item(idx))
                     labels.add("$mark${t.name.substringBeforeLast('.')}$tag")
                     visibleTracks++
@@ -750,7 +1006,7 @@ class MainActivity : Activity() {
 
         adapter.notifyDataSetChanged()
         tvListHdr.text = if (q.isEmpty()) {
-            "DAFTAR PUTAR (${tracks.size} LAGU • ${grouped.size} FOLDER)"
+            "LIBRARY (${tracks.size} LAGU • ${grouped.size} FOLDER)"
         } else {
             "HASIL ($visibleTracks/${tracks.size})"
         }
@@ -764,6 +1020,7 @@ class MainActivity : Activity() {
         runOnUiThread {
             tvTrackIdx.text = "TRACK ${i + 1} / ${tracks.size} • ${tracks[i].folder}"
             tvTitle.text = tracks[i].name.substringBeforeLast('.')
+            tvTitle.isSelected = true
             sbPos.progress = 0
             tvElapsed.text = "0:00"
             collapsedFolders.remove(tracks[i].folder)
@@ -819,6 +1076,7 @@ class MainActivity : Activity() {
         paused = false
         dacActive = false
         hwVol = false
+        meterView.active = false
         Native.abort()
         worker?.join(3000)
         worker = null
@@ -891,7 +1149,7 @@ class MainActivity : Activity() {
             paused = false
             dacActive = false
             hwVol = false
-            dacOutSpec = "Output DAC: Idle"
+            dacOutSpec = "USB DAC OUT • Idle"
             try { stopService(Intent(this, KeepAlive::class.java)) } catch (_: Exception) {}
         }
     }
@@ -1009,11 +1267,11 @@ class MainActivity : Activity() {
 
                         val rateStr = fmtRate(rate)
                         val srcKbpsStr = if (srcKbps > 0) " · $srcKbps kbps" else ""
-                        srcSpec = "Sumber: $cName · ${srcBits}-bit · $rateStr · ${ch}ch$srcKbpsStr"
+                        srcSpec = "SRC: $cName · ${srcBits}-bit · $rateStr · ${ch}ch$srcKbpsStr"
 
                         val slotNote = if (slotBits != outBits) " ($slotBits-bit slot)" else ""
                         val volNote = if (hwVol) " · HW Vol" else ""
-                        dacOutSpec = "DAC Out: $outBits-bit$slotNote · $rateStr · $outKbps kbps$volNote"
+                        dacOutSpec = "DAC: $outBits-bit$slotNote · $rateStr · $outKbps kbps$volNote"
                         dacActive = true
 
                         rateOut = rate
