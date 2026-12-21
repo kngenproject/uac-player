@@ -12,6 +12,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Ensure consistent keystore
+        run: |
+          if [ ! -f app/uac.keystore ]; then
+            keytool -genkeypair -v -keystore app/uac.keystore -storepass uacplayer \
+              -alias uac -keypass uacplayer -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=UAC Player, OU=Audio, O=Kngen, L=ID, S=ID, C=ID"
+          fi
       - run: git clone --depth 1 --branch v1.0.27 https://github.com/libusb/libusb app/src/main/cpp/libusb
       - run: sed -i "/aapt2FromMavenOverride/d" gradle.properties
       - run: gradle assembleDebug --no-daemon

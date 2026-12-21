@@ -23,13 +23,14 @@ static struct {
     int acIntf = -1, clockId = -1, speed = 0;
     std::vector<Alt> alts;
     Alt cur{};
-    int rate = 0, srcCh = 2, pps = 1000, np = 4, fb = 4, acc = 0;
+    int rate = 0, srcCh = 2, srcBits = 16, pps = 1000, np = 4, fb = 4, acc = 0;
     std::vector<uint8_t> ring;
     size_t head = 0, tail = 0, count = 0, cap = 0;
     std::mutex mu;
     std::condition_variable cv;
     std::vector<libusb_transfer*> tr;
     std::atomic<int> active{0};
+    std::atomic<int> underruns{0};
     std::atomic<bool> running{false};
     std::atomic<bool> abort{false};
     std::atomic<float> gain{1.0f};
@@ -45,8 +46,9 @@ static std::string info() {
     int outBits = g.cur.bits > 0 ? g.cur.bits : (g.cur.sub * 8);
     int slotBits = g.cur.sub * 8;
     long long kbps = ((long long)g.rate * 2 * outBits + 500) / 1000;
+    bool bp = (g.gain.load() >= 0.9999f) && (outBits >= g.srcBits);
     return "OK|" + std::to_string(g.rate) + "|" + std::to_string(outBits) + "|" +
-           std::to_string(slotBits) + "|" + std::to_string(kbps);
+           std::to_string(slotBits) + "|" + std::to_string(kbps) + "|" + (bp ? "1" : "0");
 }
 
 static void parse(libusb_config_descriptor* cfg) {
@@ -104,7 +106,7 @@ static void fill(libusb_transfer* t) {
         size_t bytes = (size_t)n * g.fb;
         size_t mx = ((size_t)g.cur.maxpkt / g.fb) * g.fb;
         if (bytes > mx) bytes = mx;
-        size_t take = std::min(bytes, g.count / g.fb * g.fb);
+        size_t take = std::min(bytes, (g.count / g.fb) * g.fb);
         if (take) {
             size_t first = std::min(take, g.ring.size() - g.head);
             memcpy(p, &g.ring[g.head], first);
@@ -112,7 +114,10 @@ static void fill(libusb_transfer* t) {
             g.head = (g.head + take) % g.ring.size();
             g.count -= take;
         }
-        if (bytes > take) memset(p + take, 0, bytes - take);
+        if (bytes > take) {
+            memset(p + take, 0, bytes - take);
+            if (g.streaming && g.count == 0) g.underruns++;
+        }
         t->iso_packet_desc[i].length = (unsigned int)bytes;
         p += bytes;
     }
@@ -174,7 +179,7 @@ static void closeAll() {
 }
 
 static void push(const std::vector<uint8_t>& o) {
-    if (g.ring.empty()) return;
+    if (g.ring.empty() || o.empty()) return;
     size_t off = 0;
     while (off < o.size() && !g.abort) {
         {
@@ -195,11 +200,84 @@ static void push(const std::vector<uint8_t>& o) {
     }
 }
 
+static void processPcm(const uint8_t* raw, int byteLen, int encoding) {
+    if (g.ring.empty() || !raw || byteLen <= 0) return;
+    // Android AudioFormat constants:
+    // 2 = ENCODING_PCM_16BIT, 4 = ENCODING_PCM_FLOAT, 21 = ENCODING_PCM_24BIT_PACKED, 22 = ENCODING_PCM_32BIT
+    int bps = (encoding == 2) ? 2 : (encoding == 21 ? 3 : 4);
+    int sc = g.srcCh;
+    int frameBytes = bps * sc;
+    int frames = byteLen / frameBytes;
+    if (frames <= 0) return;
+
+    int sub = g.cur.sub;
+    float gain = g.gain.load();
+    bool bitPerfect = (gain >= 0.9999f);
+    double dGain = (double)gain;
+
+    std::vector<uint8_t> o((size_t)frames * g.fb);
+    size_t k = 0;
+
+    auto readSample32 = [&](const uint8_t* p) -> int32_t {
+        if (encoding == 2) {
+            int16_t v16 = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            return ((int32_t)v16) << 16;
+        } else if (encoding == 21) {
+            int32_t v24 = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            if (v24 & 0x800000) v24 |= 0xFF000000;
+            return v24 << 8;
+        } else if (encoding == 22) {
+            return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+        } else {
+            float f;
+            memcpy(&f, p, 4);
+            double d = (double)f * 2147483648.0;
+            if (d >= 2147483647.0) return 2147483647;
+            if (d <= -2147483648.0) return (int32_t)0x80000000;
+            return (int32_t)llrint(d);
+        }
+    };
+
+    auto writeSample = [&](int32_t s32) {
+        if (!bitPerfect) {
+            double scaled = (double)s32 * dGain;
+            if (scaled >= 2147483647.0) s32 = 2147483647;
+            else if (scaled <= -2147483648.0) s32 = (int32_t)0x80000000;
+            else s32 = (int32_t)llrint(scaled);
+        }
+        if (sub == 2) {
+            int16_t v16 = (int16_t)(s32 >> 16);
+            o[k++] = (uint8_t)(v16 & 0xff);
+            o[k++] = (uint8_t)((v16 >> 8) & 0xff);
+        } else if (sub == 3) {
+            int32_t v24 = s32 >> 8;
+            o[k++] = (uint8_t)(v24 & 0xff);
+            o[k++] = (uint8_t)((v24 >> 8) & 0xff);
+            o[k++] = (uint8_t)((v24 >> 16) & 0xff);
+        } else {
+            o[k++] = (uint8_t)(s32 & 0xff);
+            o[k++] = (uint8_t)((s32 >> 8) & 0xff);
+            o[k++] = (uint8_t)((s32 >> 16) & 0xff);
+            o[k++] = (uint8_t)((s32 >> 24) & 0xff);
+        }
+    };
+
+    for (int f = 0; f < frames; f++) {
+        const uint8_t* fp = raw + (size_t)f * frameBytes;
+        int32_t l = readSample32(fp);
+        int32_t r = (sc > 1) ? readSample32(fp + bps) : l;
+        writeSample(l);
+        writeSample(r);
+    }
+    push(o);
+}
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jint fd) {
     closeAll();
     g.abort = false;
+    g.underruns = 0;
     libusb_set_option(nullptr, (libusb_option)2);
     int r = libusb_init(&g.ctx);
     if (r) return J(e, E("init", r));
@@ -212,20 +290,24 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jin
     if (r) return J(e, E("config", r));
     parse(cfg);
     libusb_free_config_descriptor(cfg);
-    if (g.alts.empty()) return J(e, "ERR tidak ada interface UAC2 streaming");
+    if (g.alts.empty()) return J(e, "ERR tidak ada interface UAC streaming");
     return J(e, "OK");
 }
 
-JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, jint rate, jint ch) {
-    if (g.configured && g.rate == rate) {
+JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, jint rate, jint ch, jint srcBits) {
+    int targetSub = (srcBits <= 16) ? 2 : (srcBits <= 24 ? 3 : 4);
+    if (g.configured && g.rate == rate && g.cur.sub >= targetSub) {
         g.srcCh = ch < 1 ? 1 : ch;
+        g.srcBits = srcBits;
         return J(e, info());
     }
     stopStream();
     const Alt* best = nullptr;
     bool hasStereo = false;
-    // Prioritaskan 24-bit (sub=3) / 32-bit (sub=4) sebelum 16-bit (sub=2) yang muat maxpkt
-    for (int sub : {3, 4, 2}) {
+
+    // Cocokkan bit-depth native sumber terlebih dahulu agar indikator DAC akurat
+    std::vector<int> subOrder = (srcBits <= 16) ? std::vector<int>{2, 3, 4} : std::vector<int>{3, 4, 2};
+    for (int sub : subOrder) {
         for (const Alt& a : g.alts) {
             if (a.ch != 2) continue;
             hasStereo = true;
@@ -238,11 +320,12 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
         if (best) break;
     }
     if (!hasStereo) return J(e, "ERR tidak ada alt stereo");
-    if (!best) return J(e, "ERR rate " + std::to_string(rate) + " Hz terlalu tinggi untuk DAC ini");
+    if (!best) return J(e, "ERR rate " + std::to_string(rate) + " Hz melebihi bandwidth DAC");
 
     g.cur = *best;
     g.rate = rate;
     g.srcCh = ch < 1 ? 1 : ch;
+    g.srcBits = srcBits;
     g.fb = g.cur.sub * 2;
     int sh = std::min(std::max(g.cur.interval - 1, 0), 15);
     g.pps = std::max(1, (g.speed >= LIBUSB_SPEED_HIGH ? 8000 : 1000) >> sh);
@@ -256,6 +339,7 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     if (r) return J(e, E("alt", r));
 
     if (g.clockId >= 0 && g.acIntf >= 0) {
+        // UAC 2.0 Clock Source Control
         uint8_t d[4] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16), (uint8_t)(rate >> 24)};
         uint16_t idx = (uint16_t)((g.clockId << 8) | g.acIntf);
         r = libusb_control_transfer(g.h, 0x21, 0x01, 0x0100, idx, d, 4, 1000);
@@ -264,50 +348,43 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
         r = libusb_control_transfer(g.h, 0xA1, 0x01, 0x0100, idx, q, 4, 1000);
         if (r == 4) {
             int got = q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24);
-            if (got != rate) return J(e, "ERR DAC tidak support " + std::to_string(rate) + " Hz (aktual " + std::to_string(got) + ")");
+            if (got != rate) return J(e, "ERR DAC menolak " + std::to_string(rate) + " Hz (aktual " + std::to_string(got) + ")");
         }
+    } else {
+        // UAC 1.0 Endpoint Sampling Freq Control fallback
+        uint8_t d3[3] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16)};
+        libusb_control_transfer(g.h, 0x22, 0x01, 0x0100, (uint16_t)g.cur.ep, d3, 3, 500);
     }
+
     {
         std::lock_guard<std::mutex> l(g.mu);
         g.ring.assign((size_t)rate * g.fb, 0);
         g.cap = (size_t)(rate / 4) * g.fb;
         g.head = g.tail = g.count = 0;
     }
+    g.underruns = 0;
     g.configured = true;
     return J(e, info());
 }
 
-JNIEXPORT void JNICALL Java_com_kngen_uac_Native_write(JNIEnv* e, jobject, jshortArray a, jint n) {
-    if (g.ring.empty()) return;
-    jshort* s = e->GetShortArrayElements(a, nullptr);
-    int sc = g.srcCh;
-    int frames = n / sc;
-    int sub = g.cur.sub;
-    float gain = g.gain;
-    bool scale = gain < 0.9999f;
-    std::vector<uint8_t> o((size_t)frames * g.fb);
-    size_t k = 0;
-    auto put = [&](int16_t v) {
-        if (sub == 2) {
-            int16_t out = scale ? (int16_t)lrintf(v * gain) : v;
-            o[k++] = out & 0xff;
-            o[k++] = (out >> 8) & 0xff;
-        } else {
-            int32_t v24 = scale ? (int32_t)lrintf((float)v * 256.0f * gain) : ((int32_t)v << 8);
-            if (sub == 4) o[k++] = 0;
-            o[k++] = v24 & 0xff;
-            o[k++] = (v24 >> 8) & 0xff;
-            o[k++] = (v24 >> 16) & 0xff;
-        }
-    };
-    for (int f = 0; f < frames; f++) {
-        int16_t l = s[f * sc];
-        int16_t r = sc > 1 ? s[f * sc + 1] : l;
-        put(l);
-        put(r);
-    }
-    e->ReleaseShortArrayElements(a, s, JNI_ABORT);
-    push(o);
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_writeDirect(JNIEnv* e, jobject, jobject buf, jint off, jint len, jint encoding) {
+    uint8_t* ptr = (uint8_t*)e->GetDirectBufferAddress(buf);
+    if (!ptr || len <= 0) return;
+    processPcm(ptr + off, len, encoding);
+}
+
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_writeBytes(JNIEnv* e, jobject, jbyteArray arr, jint len, jint encoding) {
+    if (!arr || len <= 0) return;
+    jbyte* ptr = e->GetByteArrayElements(arr, nullptr);
+    processPcm((const uint8_t*)ptr, len, encoding);
+    e->ReleaseByteArrayElements(arr, ptr, JNI_ABORT);
+}
+
+JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_stats(JNIEnv* e, jobject) {
+    std::lock_guard<std::mutex> l(g.mu);
+    int fillPct = g.cap > 0 ? (int)((g.count * 100) / g.cap) : 0;
+    if (fillPct > 100) fillPct = 100;
+    return J(e, std::to_string(fillPct) + "|" + std::to_string(g.underruns.load()));
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolume(JNIEnv*, jobject, jfloat v) {
@@ -336,7 +413,7 @@ JNIEXPORT void JNICALL Java_com_kngen_uac_Native_abort(JNIEnv*, jobject) {
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_stop(JNIEnv*, jobject) {
     stopStream();
-    if (g.h && g.cur.intf) libusb_set_interface_alt_setting(g.h, g.cur.intf, 0);
+    if (g.h && g.cur.ep != 0) libusb_set_interface_alt_setting(g.h, g.cur.intf, 0);
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_close(JNIEnv*, jobject) {
