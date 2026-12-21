@@ -54,7 +54,8 @@ object Native {
     external fun writeDirect(buf: ByteBuffer, off: Int, len: Int, encoding: Int)
     external fun writeBytes(arr: ByteArray, len: Int, encoding: Int)
     external fun stats(): String
-    external fun setVolume(v: Float)
+    external fun setVolumePercent(pct: Int)
+    external fun hasHwVolume(): Boolean
     external fun flush()
     external fun drain()
     external fun abort()
@@ -73,7 +74,6 @@ class MainActivity : Activity() {
     private val ACC = 0xFFF59E0B.toInt()
     private val ACC_DIM = 0x2DF59E0B
     private val GREEN = 0xFF10B981.toInt()
-    private val GREEN_DIM = 0x2610B981
     private val BLUE = 0xFF38BDF8.toInt()
     private val RED = 0xFFEF4444.toInt()
     private val TXT_PRI = 0xFFF8FAFC.toInt()
@@ -95,6 +95,7 @@ class MainActivity : Activity() {
     private lateinit var tvMsg: TextView
     private lateinit var tvElapsed: TextView
     private lateinit var tvTotal: TextView
+    private lateinit var tvVolMode: TextView
     private lateinit var tvVol: TextView
     private lateinit var tvListHdr: TextView
     private lateinit var etSearch: EditText
@@ -120,8 +121,9 @@ class MainActivity : Activity() {
     @Volatile private var srcInfo = "Menunggu file audio"
     @Volatile private var dacInfo = "Menunggu USB DAC"
     @Volatile private var nativeBp = true
+    @Volatile private var hwVolActive = false
     private var shuffle = false
-    private var repeatMode = 0 // 0 = Off, 1 = All, 2 = One
+    private var repeatMode = 0
     private var dragging = false
     private var pendingIdx = -1
     private var worker: Thread? = null
@@ -171,11 +173,16 @@ class MainActivity : Activity() {
                 tvUsbNode.setTextColor(TXT_SEC)
             }
 
-            val volBp = sbVol.progress == 100
+            val isHw = playing && hwVolActive
+            tvVolMode.text = if (isHw) "HW" else "DSP"
+            tvVolMode.setTextColor(if (isHw) GREEN else TXT_SEC)
+
+            val volBp = (sbVol.progress == 100) || isHw
             val fullBp = volBp && nativeBp
             tvBpBadge.text = when {
+                fullBp && isHw && sbVol.progress < 100 -> "★ BIT-PERFECT (HW VOL)"
                 fullBp -> "★ BIT-PERFECT"
-                volBp -> "100% VOL (RESAMPLED)"
+                volBp -> "BIT-EXACT VOL"
                 else -> "DSP VOL ${sbVol.progress}%"
             }
             tvBpBadge.setTextColor(if (fullBp) ACC else TXT_SEC)
@@ -247,7 +254,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(12), dp(12), dp(8))
         }
 
-        // 1. Header Status DAC + Quick 100% Bit-Perfect Button
+        // 1. Header Status DAC + Quick 100% Button
         val dacBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -260,7 +267,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         val btn100 = TextView(this).apply {
-            text = "100% BP"
+            text = "100% MAX"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ACC)
@@ -269,7 +276,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 sbVol.progress = 100
                 applyVol(100)
-                say("Volume dikunci 100% (Bit-Perfect Bypass)")
+                say("Volume diatur ke 100% (0 dB)")
             }
         }
         dacBar.addView(tvDacDot)
@@ -309,7 +316,6 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(8))
         }
 
-        // Signal Path Visualizer (SRC -> USB -> DAC)
         val signalBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(BG, 10, BORDER)
@@ -372,7 +378,6 @@ class MainActivity : Activity() {
         timeRow.addView(tvElapsed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         timeRow.addView(tvTotal, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        // Transport Controls: Shuffle, Prev, -10s, Play/Pause, +10s, Next, Repeat
         btnShuffle = btn("🔀") {
             shuffle = !shuffle
             sp.edit().putBoolean("shuffle", shuffle).apply()
@@ -423,19 +428,23 @@ class MainActivity : Activity() {
         playerCard.addView(timeRow)
         playerCard.addView(ctrl)
 
-        // 3. Precision Volume & Source Picker Card
+        // 3. Hardware/DSP Volume & Source Picker Card
         val toolCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(CARD, 14, BORDER)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
+        tvVolMode = txt(10f, TXT_SEC, true).apply {
+            text = "DSP"
+            gravity = Gravity.CENTER
+        }
         val bVolDown = btn("−") {
-            sbVol.progress = (sbVol.progress - 1).coerceIn(0, 100)
+            sbVol.progress = (sbVol.progress - 2).coerceIn(0, 100)
             applyVol(sbVol.progress)
         }
         val bVolUp = btn("+") {
-            sbVol.progress = (sbVol.progress + 1).coerceIn(0, 100)
+            sbVol.progress = (sbVol.progress + 2).coerceIn(0, 100)
             applyVol(sbVol.progress)
         }
         sbVol = SeekBar(this).apply {
@@ -452,10 +461,11 @@ class MainActivity : Activity() {
         val volRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            addView(tvVolMode, LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(bVolDown, LinearLayout.LayoutParams(dp(32), dp(30)))
             addView(sbVol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(bVolUp, LinearLayout.LayoutParams(dp(32), dp(30)))
-            addView(tvVol, LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(tvVol, LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         applyVol(sbVol.progress)
 
@@ -575,11 +585,13 @@ class MainActivity : Activity() {
     override fun onKeyDown(k: Int, e: KeyEvent?): Boolean {
         when (k) {
             KeyEvent.KEYCODE_VOLUME_UP -> {
-                sbVol.progress = (sbVol.progress + 5).coerceIn(0, 100)
+                sbVol.progress = (sbVol.progress + 4).coerceIn(0, 100)
+                applyVol(sbVol.progress)
                 return true
             }
             KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                sbVol.progress = (sbVol.progress - 5).coerceIn(0, 100)
+                sbVol.progress = (sbVol.progress - 4).coerceIn(0, 100)
+                applyVol(sbVol.progress)
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
@@ -662,8 +674,7 @@ class MainActivity : Activity() {
         if (hz % 1000 == 0) "${hz / 1000} kHz" else "%.1f kHz".format(hz / 1000.0)
 
     private fun applyVol(p: Int) {
-        val v = p / 100f
-        Native.setVolume(if (p == 100) 1.0f else v * v)
+        Native.setVolumePercent(p)
         tvVol.text = "$p%"
         sp.edit().putInt("vol", p).apply()
     }
@@ -826,6 +837,7 @@ class MainActivity : Activity() {
     private fun stopPlay() {
         playing = false
         paused = false
+        hwVolActive = false
         Native.abort()
         worker?.join(3000)
         worker = null
@@ -878,6 +890,7 @@ class MainActivity : Activity() {
             }
             val o = Native.open(conn.fileDescriptor)
             if (!o.startsWith("OK")) throw Exception(o)
+            hwVolActive = Native.hasHwVolume()
 
             var i = first
             var lastRate = 0
@@ -908,6 +921,7 @@ class MainActivity : Activity() {
             try { wl?.release() } catch (_: Exception) {}
             playing = false
             paused = false
+            hwVolActive = false
             dacInfo = "Idle (USB siap)"
             try { stopService(Intent(this, KeepAlive::class.java)) } catch (_: Exception) {}
         }
@@ -934,7 +948,6 @@ class MainActivity : Activity() {
         } else {
             listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
         }
-        // Jika format sudah memiliki PCM encoding eksplisit (misal WAV 24-bit), coba itu dulu
         val ordered = ArrayList<Int>()
         if (baseFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
             ordered.add(baseFormat.getInteger(MediaFormat.KEY_PCM_ENCODING))
@@ -1036,24 +1049,26 @@ class MainActivity : Activity() {
                         val r = Native.start(rate, ch, decodedBits)
                         if (!r.startsWith("OK")) throw Exception(r)
 
-                        // Parse "OK|rate|outBits|slotBits|kbps|bp"
+                        // Parse "OK|rate|outBits|slotBits|kbps|bp|hwVol"
                         val parts = r.split("|")
                         val outBits = parts.getOrNull(2)?.toIntOrNull() ?: 16
                         val slotBits = parts.getOrNull(3)?.toIntOrNull() ?: outBits
                         val outKbps = parts.getOrNull(4)?.toLongOrNull() ?: ((rate.toLong() * 2 * outBits) / 1000L)
                         nativeBp = parts.getOrNull(5) == "1"
+                        hwVolActive = parts.getOrNull(6) == "1"
 
                         val rateStr = fmtRate(rate)
                         val srcKbpsStr = if (srcKbps > 0) " · $srcKbps kbps" else ""
                         srcInfo = "$cName · $decodedBits-bit · $rateStr · ${ch}ch$srcKbpsStr"
 
                         val slotNote = if (slotBits != outBits) " ($slotBits-bit slot)" else ""
-                        dacInfo = "$outBits-bit$slotNote · $rateStr · $outKbps kbps"
+                        val volNote = if (hwVolActive) " · HW Vol" else ""
+                        dacInfo = "$outBits-bit$slotNote · $rateStr · $outKbps kbps$volNote"
 
                         updateNotification(track.name.substringBeforeLast('.'), "$outBits-bit / $rateStr → USB DAC")
                         rateOut = rate
                         started = true
-                        say("Memutar langsung ke USB DAC")
+                        say(if (hwVolActive) "USB DAC aktif (Hardware Volume)" else "USB DAC aktif (Software Volume)")
                     }
                     val bb = codec.getOutputBuffer(oi)!!
                     if (bi.size > 0) {

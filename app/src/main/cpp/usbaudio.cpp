@@ -21,12 +21,17 @@ static struct {
     libusb_device_handle* h = nullptr;
     libusb_device* dev = nullptr;
     int acIntf = -1, clockId = -1, speed = 0;
+    int fuId = -1;
+    int hwChMask = 0;
+    int16_t hwMin = 0, hwMax = 0, hwRes = 256;
+    bool hasHwVol = false;
     std::vector<Alt> alts;
     Alt cur{};
     int rate = 0, srcCh = 2, srcBits = 16, pps = 1000, np = 4, fb = 4, acc = 0;
     std::vector<uint8_t> ring;
     size_t head = 0, tail = 0, count = 0, cap = 0;
     std::mutex mu;
+    std::mutex usbMu;
     std::condition_variable cv;
     std::vector<libusb_transfer*> tr;
     std::atomic<int> active{0};
@@ -34,6 +39,7 @@ static struct {
     std::atomic<bool> running{false};
     std::atomic<bool> abort{false};
     std::atomic<float> gain{1.0f};
+    std::atomic<int> volPct{100};
     bool streaming = false;
     bool configured = false;
     std::thread th;
@@ -48,7 +54,8 @@ static std::string info() {
     long long kbps = ((long long)g.rate * 2 * outBits + 500) / 1000;
     bool bp = (g.gain.load() >= 0.9999f) && (outBits >= g.srcBits);
     return "OK|" + std::to_string(g.rate) + "|" + std::to_string(outBits) + "|" +
-           std::to_string(slotBits) + "|" + std::to_string(kbps) + "|" + (bp ? "1" : "0");
+           std::to_string(slotBits) + "|" + std::to_string(kbps) + "|" +
+           (bp ? "1" : "0") + "|" + (g.hasHwVol ? "1" : "0");
 }
 
 static void parse(libusb_config_descriptor* cfg) {
@@ -59,11 +66,44 @@ static void parse(libusb_config_descriptor* cfg) {
             if (d.bInterfaceClass != 1) continue;
             if (d.bInterfaceSubClass == 1 && a == 0) {
                 g.acIntf = d.bInterfaceNumber;
+                bool isUac2 = (d.bInterfaceProtocol == 0x20);
                 for (int p = 0; p + 2 < d.extra_length;) {
                     const uint8_t* x = d.extra + p;
                     int l = x[0];
                     if (l < 3) break;
-                    if (x[1] == 0x24 && x[2] == 0x0A && l >= 4) g.clockId = x[3];
+                    if (x[1] == 0x24) {
+                        // Clock Source (UAC2)
+                        if (x[2] == 0x0A && l >= 4) g.clockId = x[3];
+                        // Feature Unit (0x06) untuk Hardware Volume
+                        if (x[2] == 0x06 && l >= 6) {
+                            int unitId = x[3];
+                            int mask = 0;
+                            if (isUac2 && l >= 10) {
+                                // UAC2: bControlSize = 4 byte per channel
+                                uint32_t m0 = x[6] | (x[7] << 8) | (x[8] << 16) | (x[9] << 24);
+                                uint32_t m1 = (l >= 14) ? (x[10] | (x[11] << 8) | (x[12] << 16) | (x[13] << 24)) : 0;
+                                if ((m0 & 0x0C) != 0) mask |= 1;      // Master channel 0
+                                if ((m1 & 0x0C) != 0) mask |= 6;      // Left (1) & Right (2)
+                            } else if (!isUac2 && l >= 7) {
+                                // UAC1: bControlSize = x[5]
+                                int cs = x[5];
+                                if (cs > 0 && 6 + cs <= l) {
+                                    uint32_t m0 = 0;
+                                    for (int b = 0; b < std::min(cs, 4); b++) m0 |= (x[6 + b] << (8 * b));
+                                    if (m0 & 0x02) mask |= 1;
+                                    if (6 + 2 * cs <= l) {
+                                        uint32_t m1 = 0;
+                                        for (int b = 0; b < std::min(cs, 4); b++) m1 |= (x[6 + cs + b] << (8 * b));
+                                        if (m1 & 0x02) mask |= 6;
+                                    }
+                                }
+                            }
+                            if (mask != 0) {
+                                g.fuId = unitId;
+                                g.hwChMask = mask;
+                            }
+                        }
+                    }
                     p += l;
                 }
             } else if (d.bInterfaceSubClass == 2 && d.bNumEndpoints > 0) {
@@ -93,6 +133,102 @@ static void parse(libusb_config_descriptor* cfg) {
                 if (al.sub && al.ch) g.alts.push_back(al);
             }
         }
+    }
+}
+
+static bool probeHwVolume() {
+    g.hasHwVol = false;
+    if (!g.h || g.fuId < 0 || g.acIntf < 0 || g.hwChMask == 0) return false;
+    int ch = (g.hwChMask & 1) ? 0 : 1;
+    uint16_t wValue = (uint16_t)((0x02 << 8) | ch); // FU_VOLUME_CONTROL (0x02)
+    uint16_t wIndex = (uint16_t)((g.fuId << 8) | g.acIntf);
+    uint8_t buf[2] = {0};
+
+    std::lock_guard<std::mutex> ul(g.usbMu);
+    // UAC1: GET_MIN=0x82, GET_MAX=0x83, GET_RES=0x84
+    if (libusb_control_transfer(g.h, 0xA1, 0x82, wValue, wIndex, buf, 2, 300) == 2) {
+        g.hwMin = (int16_t)(buf[0] | (buf[1] << 8));
+        if (libusb_control_transfer(g.h, 0xA1, 0x83, wValue, wIndex, buf, 2, 300) == 2) {
+            g.hwMax = (int16_t)(buf[0] | (buf[1] << 8));
+            if (libusb_control_transfer(g.h, 0xA1, 0x84, wValue, wIndex, buf, 2, 300) == 2) {
+                g.hwRes = (int16_t)(buf[0] | (buf[1] << 8));
+                if (g.hwRes <= 0) g.hwRes = 1;
+            }
+            if (g.hwMax > g.hwMin) {
+                g.hasHwVol = true;
+                return true;
+            }
+        }
+    }
+
+    // UAC2: RANGE (bRequest = 0x02) mengembalikan wNumSubRanges (2B) + min(2B) + max(2B) + res(2B)
+    uint8_t rbuf[16] = {0};
+    int r = libusb_control_transfer(g.h, 0xA1, 0x02, wValue, wIndex, rbuf, sizeof(rbuf), 300);
+    if (r >= 8) {
+        uint16_t nSub = rbuf[0] | (rbuf[1] << 8);
+        if (nSub >= 1) {
+            g.hwMin = (int16_t)(rbuf[2] | (rbuf[3] << 8));
+            g.hwMax = (int16_t)(rbuf[4] | (rbuf[5] << 8));
+            g.hwRes = (int16_t)(rbuf[6] | (rbuf[7] << 8));
+            if (g.hwRes <= 0) g.hwRes = 1;
+            if (g.hwMax > g.hwMin) {
+                g.hasHwVol = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool applyHwVolumePct(int pct) {
+    if (!g.hasHwVol || !g.h || g.fuId < 0 || g.acIntf < 0) return false;
+    pct = std::max(0, std::min(100, pct));
+
+    // Konversi persentase ke skala dB logaritmik DAC (rentang 0..60 dB atau sesuai hwMin..hwMax)
+    int32_t span = (int32_t)g.hwMax - (int32_t)g.hwMin;
+    int32_t maxDrop = std::min<int32_t>(span, 60 * 256); // 60 dB (1/256 dB per step)
+    int32_t target;
+    if (pct == 100) {
+        target = g.hwMax;
+    } else if (pct == 0) {
+        target = g.hwMin;
+    } else {
+        double norm = log10(1.0 + 9.0 * (pct / 100.0)); // Kurva logaritmik alami telinga manusia
+        target = g.hwMax - (int32_t)llround((1.0 - norm) * maxDrop);
+    }
+
+    if (g.hwRes > 1) {
+        target = g.hwMin + ((target - g.hwMin) / g.hwRes) * g.hwRes;
+    }
+    target = std::max<int32_t>(g.hwMin, std::min<int32_t>(g.hwMax, target));
+
+    int16_t val = (int16_t)target;
+    uint8_t data[2] = {(uint8_t)(val & 0xff), (uint8_t)((val >> 8) & 0xff)};
+    uint16_t wIndex = (uint16_t)((g.fuId << 8) | g.acIntf);
+
+    std::lock_guard<std::mutex> ul(g.usbMu);
+    bool ok = false;
+    if (g.hwChMask & 1) {
+        int r = libusb_control_transfer(g.h, 0x21, 0x01, (uint16_t)((0x02 << 8) | 0), wIndex, data, 2, 300);
+        if (r == 2) ok = true;
+    }
+    if (g.hwChMask & 6) {
+        int r1 = libusb_control_transfer(g.h, 0x21, 0x01, (uint16_t)((0x02 << 8) | 1), wIndex, data, 2, 300);
+        int r2 = libusb_control_transfer(g.h, 0x21, 0x01, (uint16_t)((0x02 << 8) | 2), wIndex, data, 2, 300);
+        if (r1 == 2 || r2 == 2) ok = true;
+    }
+    return ok;
+}
+
+static void syncVolumeState(int pct) {
+    pct = std::max(0, std::min(100, pct));
+    g.volPct = pct;
+    if (g.hasHwVol && applyHwVolumePct(pct)) {
+        // DAC mengurus attenuasi volume secara hardware -> PCM tetap 1.0f (Bit-Perfect!)
+        g.gain = 1.0f;
+    } else {
+        float v = pct / 100.0f;
+        g.gain = (pct == 100) ? 1.0f : (v * v);
     }
 }
 
@@ -175,6 +311,9 @@ static void closeAll() {
     g.alts.clear();
     g.acIntf = -1;
     g.clockId = -1;
+    g.fuId = -1;
+    g.hwChMask = 0;
+    g.hasHwVol = false;
     g.cur = Alt{};
 }
 
@@ -202,8 +341,6 @@ static void push(const std::vector<uint8_t>& o) {
 
 static void processPcm(const uint8_t* raw, int byteLen, int encoding) {
     if (g.ring.empty() || !raw || byteLen <= 0) return;
-    // Android AudioFormat constants:
-    // 2 = ENCODING_PCM_16BIT, 4 = ENCODING_PCM_FLOAT, 21 = ENCODING_PCM_24BIT_PACKED, 22 = ENCODING_PCM_32BIT
     int bps = (encoding == 2) ? 2 : (encoding == 21 ? 3 : 4);
     int sc = g.srcCh;
     int frameBytes = bps * sc;
@@ -291,7 +428,12 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_open(JNIEnv* e, jobject, jin
     parse(cfg);
     libusb_free_config_descriptor(cfg);
     if (g.alts.empty()) return J(e, "ERR tidak ada interface UAC streaming");
-    return J(e, "OK");
+
+    if (g.acIntf >= 0) libusb_claim_interface(g.h, g.acIntf);
+    probeHwVolume();
+    syncVolumeState(g.volPct.load());
+
+    return J(e, g.hasHwVol ? "OK|HW" : "OK|DSP");
 }
 
 JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, jint rate, jint ch, jint srcBits) {
@@ -305,7 +447,6 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     const Alt* best = nullptr;
     bool hasStereo = false;
 
-    // Cocokkan bit-depth native sumber terlebih dahulu agar indikator DAC akurat
     std::vector<int> subOrder = (srcBits <= 16) ? std::vector<int>{2, 3, 4} : std::vector<int>{3, 4, 2};
     for (int sub : subOrder) {
         for (const Alt& a : g.alts) {
@@ -332,29 +473,32 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     g.np = std::max(1, g.pps / 200);
 
     int r;
-    if (g.acIntf >= 0) libusb_claim_interface(g.h, g.acIntf);
-    r = libusb_claim_interface(g.h, g.cur.intf);
-    if (r) return J(e, E("claim", r));
-    r = libusb_set_interface_alt_setting(g.h, g.cur.intf, g.cur.alt);
-    if (r) return J(e, E("alt", r));
+    {
+        std::lock_guard<std::mutex> ul(g.usbMu);
+        if (g.acIntf >= 0) libusb_claim_interface(g.h, g.acIntf);
+        r = libusb_claim_interface(g.h, g.cur.intf);
+        if (r) return J(e, E("claim", r));
+        r = libusb_set_interface_alt_setting(g.h, g.cur.intf, g.cur.alt);
+        if (r) return J(e, E("alt", r));
 
-    if (g.clockId >= 0 && g.acIntf >= 0) {
-        // UAC 2.0 Clock Source Control
-        uint8_t d[4] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16), (uint8_t)(rate >> 24)};
-        uint16_t idx = (uint16_t)((g.clockId << 8) | g.acIntf);
-        r = libusb_control_transfer(g.h, 0x21, 0x01, 0x0100, idx, d, 4, 1000);
-        if (r < 0) return J(e, E("set rate", r));
-        uint8_t q[4] = {0};
-        r = libusb_control_transfer(g.h, 0xA1, 0x01, 0x0100, idx, q, 4, 1000);
-        if (r == 4) {
-            int got = q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24);
-            if (got != rate) return J(e, "ERR DAC menolak " + std::to_string(rate) + " Hz (aktual " + std::to_string(got) + ")");
+        if (g.clockId >= 0 && g.acIntf >= 0) {
+            uint8_t d[4] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16), (uint8_t)(rate >> 24)};
+            uint16_t idx = (uint16_t)((g.clockId << 8) | g.acIntf);
+            r = libusb_control_transfer(g.h, 0x21, 0x01, 0x0100, idx, d, 4, 1000);
+            if (r < 0) return J(e, E("set rate", r));
+            uint8_t q[4] = {0};
+            r = libusb_control_transfer(g.h, 0xA1, 0x01, 0x0100, idx, q, 4, 1000);
+            if (r == 4) {
+                int got = q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24);
+                if (got != rate) return J(e, "ERR DAC menolak " + std::to_string(rate) + " Hz (aktual " + std::to_string(got) + ")");
+            }
+        } else {
+            uint8_t d3[3] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16)};
+            libusb_control_transfer(g.h, 0x22, 0x01, 0x0100, (uint16_t)g.cur.ep, d3, 3, 500);
         }
-    } else {
-        // UAC 1.0 Endpoint Sampling Freq Control fallback
-        uint8_t d3[3] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16)};
-        libusb_control_transfer(g.h, 0x22, 0x01, 0x0100, (uint16_t)g.cur.ep, d3, 3, 500);
     }
+
+    syncVolumeState(g.volPct.load());
 
     {
         std::lock_guard<std::mutex> l(g.mu);
@@ -387,8 +531,12 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_stats(JNIEnv* e, jobject) {
     return J(e, std::to_string(fillPct) + "|" + std::to_string(g.underruns.load()));
 }
 
-JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolume(JNIEnv*, jobject, jfloat v) {
-    g.gain = v < 0 ? 0 : (v > 1 ? 1 : v);
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolumePercent(JNIEnv*, jobject, jint pct) {
+    syncVolumeState(pct);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_kngen_uac_Native_hasHwVolume(JNIEnv*, jobject) {
+    return g.hasHwVol ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_flush(JNIEnv*, jobject) {
@@ -413,6 +561,7 @@ JNIEXPORT void JNICALL Java_com_kngen_uac_Native_abort(JNIEnv*, jobject) {
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_stop(JNIEnv*, jobject) {
     stopStream();
+    std::lock_guard<std::mutex> ul(g.usbMu);
     if (g.h && g.cur.ep != 0) libusb_set_interface_alt_setting(g.h, g.cur.intf, 0);
 }
 
