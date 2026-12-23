@@ -3,4 +3,3 @@ build/
 local.properties
 app/src/main/cpp/libusb/
 app/src/main/jniLibs/
-VERSION

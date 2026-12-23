@@ -1,4 +1,6 @@
-1.0.1
+2.0.0
 --- CHANGELOG ---
-[1.0.1] - Auto build on 2026-12-21 05:40
-[1.0.0] - Initial release
+[2.0.0] - Poweramp-inspired UI/UX, 10-Band 64-bit Biquad EQ, Rotary Tone Knobs, Wavebar Seekbar, 3-Mode Visualizer & Auto Bit-Perfect Bypass
+[1.2.0] - Sony Walkman Deck UI, Dual Analog VU / 16-Band Goertzel RTA, Folder Grouping & Unified Keystore
+[1.0.1] - Auto build & USB Audio Class hardware volume refinement
+[1.0.0] - Initial Direct USB DAC Isochronous Playback release
