@@ -15,10 +15,36 @@
 #include <algorithm>
 #include <chrono>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 struct Alt { int intf, alt, ep, maxpkt, interval, sub, bits, ch; };
+
+struct Biquad {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    double z1L = 0.0, z2L = 0.0, z1R = 0.0, z2R = 0.0;
+
+    void reset() { z1L = z2L = z1R = z2R = 0.0; }
+
+    inline double processL(double in) {
+        double out = b0 * in + z1L;
+        z1L = b1 * in - a1 * out + z2L;
+        z2L = b2 * in - a2 * out;
+        return out;
+    }
+
+    inline double processR(double in) {
+        double out = b0 * in + z1R;
+        z1R = b1 * in - a1 * out + z2R;
+        z2R = b2 * in - a2 * out;
+        return out;
+    }
+};
 
 static constexpr int SPEC_N = 256;
 static constexpr int SPEC_BANDS = 16;
+static constexpr int EQ_BANDS = 12; // 0..9 = 10-band EQ, 10 = Bass shelf, 11 = Treble shelf
 
 static struct {
     libusb_context* ctx = nullptr;
@@ -32,16 +58,20 @@ static struct {
     int rate = 0, srcCh = 2, srcBits = 16, pps = 1000, np = 4, fb = 4, acc = 0;
     std::vector<uint8_t> ring;
     size_t head = 0, tail = 0, count = 0, cap = 0;
-    std::mutex mu, usbMu;
+    std::mutex mu, usbMu, dspMu;
     std::condition_variable cv;
     std::vector<libusb_transfer*> tr;
     std::atomic<int> active{0}, volPct{100}, peakL{0}, peakR{0};
-    std::atomic<uint64_t> specLo{0}, specHi{0};
+    std::atomic<uint64_t> specLo{0}, specHi{0}, waveLo{0}, waveHi{0};
     float goertzelCoeff[SPEC_BANDS]{};
     float specWin[SPEC_N]{};
     int specPos = 0;
-    std::atomic<bool> running{false}, abort{false};
+    std::atomic<bool> running{false}, abort{false}, eqEnabled{false};
     std::atomic<float> gain{1.0f};
+    float eqDb[EQ_BANDS]{};
+    float preampDb = 0.0f;
+    double preampLin = 1.0;
+    Biquad filters[EQ_BANDS]{};
     bool streaming = false;
     bool configured = false;
     std::thread th;
@@ -50,10 +80,90 @@ static struct {
 static jstring J(JNIEnv* e, const std::string& s) { return e->NewStringUTF(s.c_str()); }
 static std::string E(const char* w, int r) { return std::string("ERR ") + w + ": " + libusb_error_name(r); }
 
+static void rebuildBiquadLocked(int idx, int rate) {
+    static const double freqs[10] = {
+        31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+    };
+    double sr = rate > 0 ? (double)rate : 44100.0;
+    double db = (idx >= 0 && idx < EQ_BANDS) ? (double)g.eqDb[idx] : 0.0;
+    Biquad& q = g.filters[idx];
+
+    if (std::abs(db) < 0.05) {
+        q.b0 = 1.0; q.b1 = 0.0; q.b2 = 0.0; q.a1 = 0.0; q.a2 = 0.0;
+        return;
+    }
+
+    if (idx < 10) {
+        double f0 = freqs[idx];
+        if (f0 >= sr * 0.46) {
+            q.b0 = 1.0; q.b1 = 0.0; q.b2 = 0.0; q.a1 = 0.0; q.a2 = 0.0;
+            return;
+        }
+        double A = std::pow(10.0, db / 40.0);
+        double w0 = 2.0 * M_PI * f0 / sr;
+        double cw = std::cos(w0);
+        double sw = std::sin(w0);
+        double alpha = sw / (2.0 * 1.414);
+        double b0 = 1.0 + alpha * A;
+        double b1 = -2.0 * cw;
+        double b2 = 1.0 - alpha * A;
+        double a0 = 1.0 + alpha / A;
+        double a1 = -2.0 * cw;
+        double a2 = 1.0 - alpha / A;
+        q.b0 = b0 / a0; q.b1 = b1 / a0; q.b2 = b2 / a0;
+        q.a1 = a1 / a0; q.a2 = a2 / a0;
+    } else if (idx == 10) {
+        // Low Shelf (Bass) @ 105 Hz
+        double f0 = std::min(105.0, sr * 0.4);
+        double A = std::pow(10.0, db / 40.0);
+        double w0 = 2.0 * M_PI * f0 / sr;
+        double cw = std::cos(w0);
+        double sw = std::sin(w0);
+        double S = 0.75;
+        double alpha = (sw / 2.0) * std::sqrt((A + 1.0 / A) * (1.0 / S - 1.0) + 2.0);
+        double beta = 2.0 * std::sqrt(A) * alpha;
+        double b0 = A * ((A + 1.0) - (A - 1.0) * cw + beta);
+        double b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+        double b2 = A * ((A + 1.0) - (A - 1.0) * cw - beta);
+        double a0 = (A + 1.0) + (A - 1.0) * cw + beta;
+        double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+        double a2 = (A + 1.0) + (A - 1.0) * cw - beta;
+        q.b0 = b0 / a0; q.b1 = b1 / a0; q.b2 = b2 / a0;
+        q.a1 = a1 / a0; q.a2 = a2 / a0;
+    } else if (idx == 11) {
+        // High Shelf (Treble) @ 8500 Hz
+        double f0 = std::min(8500.0, sr * 0.42);
+        double A = std::pow(10.0, db / 40.0);
+        double w0 = 2.0 * M_PI * f0 / sr;
+        double cw = std::cos(w0);
+        double sw = std::sin(w0);
+        double S = 0.75;
+        double alpha = (sw / 2.0) * std::sqrt((A + 1.0 / A) * (1.0 / S - 1.0) + 2.0);
+        double beta = 2.0 * std::sqrt(A) * alpha;
+        double b0 = A * ((A + 1.0) + (A - 1.0) * cw + beta);
+        double b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+        double b2 = A * ((A + 1.0) + (A - 1.0) * cw - beta);
+        double a0 = (A + 1.0) - (A - 1.0) * cw + beta;
+        double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+        double a2 = (A + 1.0) - (A - 1.0) * cw - beta;
+        q.b0 = b0 / a0; q.b1 = b1 / a0; q.b2 = b2 / a0;
+        q.a1 = a1 / a0; q.a2 = a2 / a0;
+    }
+}
+
+static void updateAllFilters(int rate) {
+    std::lock_guard<std::mutex> dl(g.dspMu);
+    for (int i = 0; i < EQ_BANDS; i++) {
+        g.filters[i].reset();
+        rebuildBiquadLocked(i, rate);
+    }
+    g.preampLin = std::pow(10.0, (double)g.preampDb / 20.0);
+}
+
 static void initGoertzel(int rate) {
     static const float freqs[SPEC_BANDS] = {
-        50.f, 80.f, 125.f, 200.f, 315.f, 500.f, 800.f, 1250.f,
-        2000.f, 3150.f, 4500.f, 6300.f, 8500.f, 11000.f, 13500.f, 16000.f
+        32.f, 55.f, 90.f, 140.f, 220.f, 350.f, 550.f, 880.f,
+        1400.f, 2200.f, 3400.f, 5000.f, 7200.f, 10000.f, 13000.f, 16000.f
     };
     float sr = rate > 0 ? (float)rate : 44100.f;
     float nyq = sr * 0.46f;
@@ -82,11 +192,20 @@ static void pushSpectrumWindow() {
         int norm = (int)std::lround(((db + 48.0f) / 48.0f) * 255.0f);
         vals[b] = (uint8_t)std::max(0, std::min(255, norm));
     }
-    uint64_t lo = 0, hi = 0;
+    uint64_t lo = 0, hi = 0, wlo = 0, whi = 0;
     for (int i = 0; i < 8; i++) {
         lo |= ((uint64_t)vals[i]) << (i * 8);
         hi |= ((uint64_t)vals[i + 8]) << (i * 8);
+        int idx0 = i * (SPEC_N / 16);
+        int idx1 = (i + 8) * (SPEC_N / 16);
+        uint8_t sA = (uint8_t)std::max(0, std::min(255, (int)std::lround((g.specWin[idx0] * 0.5f + 0.5f) * 255.0f)));
+        uint8_t sB = (uint8_t)std::max(0, std::min(255, (int)std::lround((g.specWin[idx1] * 0.5f + 0.5f) * 255.0f)));
+        wlo |= ((uint64_t)sA) << (i * 8);
+        whi |= ((uint64_t)sB) << (i * 8);
     }
+    g.waveLo.store(wlo, std::memory_order_relaxed);
+    g.waveHi.store(whi, std::memory_order_relaxed);
+
     auto mergeMax = [](std::atomic<uint64_t>& dst, uint64_t incoming) {
         uint64_t cur = dst.load(std::memory_order_relaxed);
         while (true) {
@@ -107,7 +226,7 @@ static std::string info() {
     int outBits = g.cur.bits > 0 ? g.cur.bits : (g.cur.sub * 8);
     int slotBits = g.cur.sub * 8;
     long long kbps = ((long long)g.rate * 2 * outBits + 500) / 1000;
-    bool bp = (g.gain.load() >= 0.9999f) && (outBits >= g.srcBits);
+    bool bp = (!g.eqEnabled.load()) && (g.gain.load() >= 0.9999f) && (outBits >= g.srcBits);
     return "OK|" + std::to_string(g.rate) + "|" + std::to_string(outBits) + "|" +
            std::to_string(slotBits) + "|" + std::to_string(kbps) + "|" +
            (bp ? "1" : "0") + "|" + (g.hasHwVol ? "1" : "0");
@@ -244,6 +363,8 @@ static void stopStream() {
     g.peakR = 0;
     g.specLo = 0;
     g.specHi = 0;
+    g.waveLo = 0x8080808080808080ULL;
+    g.waveHi = 0x8080808080808080ULL;
     g.specPos = 0;
     std::lock_guard<std::mutex> l(g.mu);
     g.head = g.tail = g.count = 0;
@@ -333,14 +454,31 @@ static void syncVol(int pct) {
     else { float v = pct / 100.0f; g.gain = pct == 100 ? 1.0f : (v * v); }
 }
 
+static inline int32_t doubleToInt32SoftLimit(double d) {
+    // Soft-knee limiter above 0.92 full-scale so EQ boosts never harshly clip
+    constexpr double FULL = 2147483647.0;
+    constexpr double KNEE = 0.92;
+    double norm = d / FULL;
+    if (norm > KNEE) {
+        double excess = norm - KNEE;
+        norm = KNEE + (1.0 - KNEE) * std::tanh(excess / (1.0 - KNEE));
+    } else if (norm < -KNEE) {
+        double excess = -norm - KNEE;
+        norm = -(KNEE + (1.0 - KNEE) * std::tanh(excess / (1.0 - KNEE)));
+    }
+    double scaled = norm * FULL;
+    return scaled >= 2147483647.0 ? 2147483647 : (scaled <= -2147483648.0 ? (int32_t)0x80000000 : (int32_t)llrint(scaled));
+}
+
 static void writePcm(const uint8_t* raw, int len, int enc) {
     if (g.ring.empty() || !raw || len <= 0) return;
     int bps = enc == 2 ? 2 : (enc == 21 ? 3 : 4);
     int sc = g.srcCh, fbIn = bps * sc, frames = len / fbIn;
     if (frames <= 0) return;
     int sub = g.cur.sub;
-    float gain = g.gain.load();
-    bool bp = gain >= 0.9999f;
+    float gain = g.gain.load(std::memory_order_relaxed);
+    bool useEq = g.eqEnabled.load(std::memory_order_relaxed);
+    bool bp = (!useEq) && (gain >= 0.9999f);
     double dg = gain;
     std::vector<uint8_t> o((size_t)frames * g.fb);
     size_t k = 0;
@@ -355,15 +493,34 @@ static void writePcm(const uint8_t* raw, int len, int enc) {
         return d >= 2147483647.0 ? 2147483647 : (d <= -2147483648.0 ? (int32_t)0x80000000 : (int32_t)llrint(d));
     };
     auto put32 = [&](int32_t s) {
-        if (!bp) { double d = (double)s * dg; s = d >= 2147483647.0 ? 2147483647 : (d <= -2147483648.0 ? (int32_t)0x80000000 : (int32_t)llrint(d)); }
+        if (!bp && !useEq) {
+            double d = (double)s * dg;
+            s = d >= 2147483647.0 ? 2147483647 : (d <= -2147483648.0 ? (int32_t)0x80000000 : (int32_t)llrint(d));
+        }
         if (sub == 2) { int16_t v = (int16_t)(s >> 16); o[k++] = v & 0xff; o[k++] = (v >> 8) & 0xff; }
         else if (sub == 3) { int32_t v = s >> 8; o[k++] = v & 0xff; o[k++] = (v >> 8) & 0xff; o[k++] = (v >> 16) & 0xff; }
         else { o[k++] = s & 0xff; o[k++] = (s >> 8) & 0xff; o[k++] = (s >> 16) & 0xff; o[k++] = (s >> 24) & 0xff; }
     };
+
+    std::unique_lock<std::mutex> dl(g.dspMu, std::defer_lock);
+    if (useEq) dl.lock();
+
     for (int f = 0; f < frames; f++) {
         const uint8_t* fp = raw + (size_t)f * fbIn;
         int32_t l = read32(fp);
         int32_t r = sc > 1 ? read32(fp + bps) : l;
+
+        if (useEq) {
+            double fl = (double)l * g.preampLin;
+            double fr = (double)r * g.preampLin;
+            for (int b = 0; b < EQ_BANDS; b++) {
+                fl = g.filters[b].processL(fl);
+                fr = g.filters[b].processR(fr);
+            }
+            l = doubleToInt32SoftLimit(fl * dg);
+            r = doubleToInt32SoftLimit(fr * dg);
+        }
+
         int al = std::abs(l >> 16);
         int ar = std::abs(r >> 16);
         if (al > maxL) maxL = al;
@@ -379,6 +536,8 @@ static void writePcm(const uint8_t* raw, int len, int enc) {
         put32(l);
         put32(r);
     }
+    if (dl.owns_lock()) dl.unlock();
+
     int curL = g.peakL.load(std::memory_order_relaxed);
     while (maxL > curL && !g.peakL.compare_exchange_weak(curL, maxL, std::memory_order_relaxed)) {}
     int curR = g.peakR.load(std::memory_order_relaxed);
@@ -445,6 +604,7 @@ JNIEXPORT jstring JNICALL Java_com_kngen_uac_Native_start(JNIEnv* e, jobject, ji
     g.pps = std::max(1, (g.speed >= LIBUSB_SPEED_HIGH ? 8000 : 1000) >> sh);
     g.np = std::max(1, g.pps / 200);
     initGoertzel(rate);
+    updateAllFilters(rate);
 
     int r;
     {
@@ -507,14 +667,53 @@ JNIEXPORT jlong JNICALL Java_com_kngen_uac_Native_spectrumHi(JNIEnv*, jobject) {
     return (jlong)g.specHi.exchange(0, std::memory_order_relaxed);
 }
 
+JNIEXPORT jlong JNICALL Java_com_kngen_uac_Native_waveformLo(JNIEnv*, jobject) {
+    return (jlong)g.waveLo.load(std::memory_order_relaxed);
+}
+
+JNIEXPORT jlong JNICALL Java_com_kngen_uac_Native_waveformHi(JNIEnv*, jobject) {
+    return (jlong)g.waveHi.load(std::memory_order_relaxed);
+}
+
+JNIEXPORT jint JNICALL Java_com_kngen_uac_Native_bufferPercent(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> l(g.mu);
+    if (g.cap == 0) return 0;
+    return (jint)std::min<size_t>(100, (g.count * 100) / g.cap);
+}
+
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setVolumePercent(JNIEnv*, jobject, jint pct) {
     syncVol(pct);
 }
 
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setEqEnabled(JNIEnv*, jobject, jboolean enabled) {
+    bool en = (enabled == JNI_TRUE);
+    if (en != g.eqEnabled.load()) {
+        std::lock_guard<std::mutex> dl(g.dspMu);
+        for (int i = 0; i < EQ_BANDS; i++) g.filters[i].reset();
+        g.eqEnabled.store(en);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_kngen_uac_Native_setEqBand(JNIEnv*, jobject, jint band, jfloat gainDb) {
+    float clamped = std::max(-15.0f, std::min(15.0f, gainDb));
+    std::lock_guard<std::mutex> dl(g.dspMu);
+    if (band >= 0 && band < EQ_BANDS) {
+        g.eqDb[band] = clamped;
+        rebuildBiquadLocked(band, g.rate);
+    } else if (band == 12) {
+        g.preampDb = clamped;
+        g.preampLin = std::pow(10.0, (double)clamped / 20.0);
+    }
+}
+
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_flush(JNIEnv*, jobject) {
-    std::lock_guard<std::mutex> l(g.mu);
-    g.head = g.tail = g.count = 0;
-    g.cv.notify_all();
+    {
+        std::lock_guard<std::mutex> l(g.mu);
+        g.head = g.tail = g.count = 0;
+        g.cv.notify_all();
+    }
+    std::lock_guard<std::mutex> dl(g.dspMu);
+    for (int i = 0; i < EQ_BANDS; i++) g.filters[i].reset();
 }
 
 JNIEXPORT void JNICALL Java_com_kngen_uac_Native_drain(JNIEnv*, jobject) {
