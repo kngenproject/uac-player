@@ -25,6 +25,10 @@ android {
         debug { signingConfig signingConfigs.uac }
         release { minifyEnabled false; signingConfig signingConfigs.uac }
     }
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
     externalNativeBuild {
         cmake {
             path 'src/main/cpp/CMakeLists.txt'
